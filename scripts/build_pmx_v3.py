@@ -169,7 +169,7 @@ def write_pmx(out_path: Path, name_jp: str, name_en: str, vertices, faces, textu
     buf += struct.pack("<i", len(materials))
     for m in materials:
         buf += pmx_str(m["name"]) + pmx_str(m["name"])
-        buf += struct.pack("<4f3ff3fB4ffbBBb",
+        buf += struct.pack("<4f3ff3fB4ffbbBBb",
             1.0, 1.0, 1.0, 1.0,
             0.25, 0.25, 0.25, 8.0,
             0.55, 0.55, 0.55,
