@@ -108,5 +108,6 @@ jobs:
           7z a -tzip -mx=5 "starward_female02_head_all_${{ github.run_id }}.zip" ./out/*
           gh release create "female02-head-${{ github.run_id }}" \
             "starward_female02_head_all_${{ github.run_id }}.zip" \
+            --repo "${{ github.repository }}" \
             --title "Starward unit_head_female02 Full (${{ github.run_id }})" \
-            --notes "All unit_head_female02 bundles including female02_eyelash, female02_head_color, and head01_mat."
+            --notes "All unit_head_female02 bundles including eyelash_galahadblack01, eyelash_galahadwhite01, female02_head_color, and head01_mat."
