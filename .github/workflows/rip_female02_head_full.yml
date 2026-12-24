@@ -1,0 +1,112 @@
+name: Rip ALL unit_head_female02 Bundles
+
+on:
+  workflow_dispatch:
+    inputs:
+      art3d_version:
+        description: "Versi manifest Art3D_*.bytes"
+        required: true
+        default: "470"
+      cdn_host:
+        description: "CDN Host Starward"
+        required: true
+        default: "cdn-xzy-cp.shengtiangames.com"
+
+permissions:
+  contents: write
+
+jobs:
+  rip-female02-head:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y p7zip-full
+          pip install UnityPy Pillow
+
+      - name: Download & decrypt all unit_head_female02 bundles
+        env:
+          ART_VER: ${{ github.event.inputs.art3d_version }}
+          CDN_HOST: ${{ github.event.inputs.cdn_host }}
+        run: |
+          python - << 'EOF'
+          import os, re, struct, urllib.request, pathlib
+          import UnityPy
+
+          cdn = os.environ["CDN_HOST"]
+          ver = os.environ["ART_VER"]
+          out_b = pathlib.Path("out/bundles")
+          out_t = pathlib.Path("out/textures")
+          out_b.mkdir(parents=True, exist_ok=True)
+          out_t.mkdir(parents=True, exist_ok=True)
+
+          def get(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return r.read()
+
+          def dec_tail16(data):
+              if data[:7] == b"UnityFS" or len(data) <= 16:
+                  return data
+              key, body = data[-16:], data[:-16]
+              d = bytes(b ^ key[i & 15] for i, b in enumerate(body))
+              if d[:7] == b"UnityFS":
+                  return d
+              return bytes(b ^ key[i & 15] for i, b in enumerate(data))
+
+          def parse_entries(data):
+              res, seen = [], set()
+              for m in re.finditer(rb"([a-zA-Z0-9_./\\-]{6,220}\.bundle)", data):
+                  nb, st, ed = m.group(1), m.start(1), m.end(1)
+                  if st < 2 or ed + 56 > len(data): continue
+                  if struct.unpack_from("<H", data, st - 2)[0] != len(nb): continue
+                  if struct.unpack_from("<H", data, ed + 4)[0] != 32: continue
+                  fh = data[ed + 6 : ed + 38]
+                  if not re.fullmatch(rb"[0-9a-f]{32}", fh): continue
+                  if struct.unpack_from("<H", data, ed + 38)[0] != 8: continue
+                  pair = (nb.decode("ascii", "ignore"), fh.decode("ascii"))
+                  if pair not in seen:
+                      seen.add(pair)
+                      res.append(pair)
+              return res
+
+          raw_man = get(f"https://{cdn}/Bundles/Android/Art3D/{ver}/Art3D_{ver}.bytes")
+          entries = parse_entries(raw_man)
+          matched = [(bn, fh) for bn, fh in entries if "unit_head_female02" in bn.lower()]
+          print(f"Found {len(matched)} unit_head_female02 bundles in Art3D_{ver}.")
+
+          lines = []
+          for bn, fh in sorted(matched):
+              data = get(f"https://{cdn}/Bundles/Android/Art3D/{ver}/{fh}.bundle")
+              dec = dec_tail16(data)
+              safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", bn)
+              bp = out_b / f"Art3D_{ver}__{safe}"
+              bp.write_bytes(dec)
+              lines.append(f"OK {bn} ({len(dec)/1024:.1f} KB, UnityFS={dec[:7]==b'UnityFS'})")
+              if any(k in bn.lower() for k in ("eyelash", "eyebrow", "head_color", "head_face", "head_lips", "head_nose", "eyeshadow")):
+                  env = UnityPy.load(str(bp))
+                  for obj in env.objects:
+                      if obj.type.name == "Texture2D":
+                          t = obj.read()
+                          if any(w in t.m_Name.lower() for w in ("galahad", "lash", "brow", "head")):
+                              t.image.save(out_t / f"{t.m_Name}.png")
+                              lines.append(f"  TEX {t.m_Name} ({t.m_Width}x{t.m_Height})")
+
+          pathlib.Path("out/report.txt").write_text("\n".join(lines), encoding="utf-8")
+          print("\n".join(lines))
+          EOF
+
+      - name: Package ZIP & Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          7z a -tzip -mx=5 "starward_female02_head_all_${{ github.run_id }}.zip" ./out/*
+          gh release create "female02-head-${{ github.run_id }}" \
+            "starward_female02_head_all_${{ github.run_id }}.zip" \
+            --title "Starward unit_head_female02 Full (${{ github.run_id }})" \
+            --notes "All unit_head_female02 bundles including female02_eyelash, female02_head_color, and head01_mat."
