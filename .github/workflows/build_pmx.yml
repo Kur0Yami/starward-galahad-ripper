@@ -1,0 +1,45 @@
+name: Build Galahad PMX to models/
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "URL ZIP Release hasil Rip"
+        required: true
+        default: "https://github.com/Kur0Yami/starward-galahad-ripper/releases/download/rip-2-51475991369/starward_galahadblack_galahadwhite.zip"
+
+permissions:
+  contents: write
+
+jobs:
+  build-pmx:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install requests
+        run: pip install requests
+
+      - name: Build 4 PMX Models into models/
+        env:
+          ZIP_URL: ${{ github.event.inputs.zip_url }}
+        run: python scripts/build_pmx.py
+
+      - name: Commit & Push models/ to Repo Root
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add models/
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan pada models/."
+          else
+            git commit -m "Add Galahad Black & White PMX models + weapons"
+            git push
+          fi
