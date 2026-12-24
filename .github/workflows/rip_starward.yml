@@ -1,4 +1,4 @@
-name: Starward Rip to Release
+name: Starward Rip v3 Raw (Release)
 
 on:
   workflow_dispatch:
@@ -7,14 +7,18 @@ on:
         description: "Filter karakter (pisahkan koma)"
         required: true
         default: "galahadblack,galahadwhite"
+      include_head:
+        description: "Sertakan shared unit_head_female01 (1=ya, 0=tidak)"
+        required: true
+        default: "1"
+      skip_effects:
+        description: "Lewati efek partikel (1=ya, 0=tidak)"
+        required: true
+        default: "1"
       cdn_host:
         description: "Host CDN Starward"
         required: true
         default: "cdn-xzy-cp.shengtiangames.com"
-      categories:
-        description: "Kategori manifest (CharacterMesh,Art3D,AnimationPacket)"
-        required: true
-        default: "CharacterMesh,Art3D"
       scan_span:
         description: "Rentang scan versi (+)"
         required: true
@@ -22,11 +26,7 @@ on:
       max_bundles:
         description: "Maks bundle diunduh"
         required: true
-        default: "40"
-      skip_effects:
-        description: "Lewati efek partikel (1=ya, 0=tidak)"
-        required: true
-        default: "1"
+        default: "80"
 
 permissions:
   contents: write
@@ -49,23 +49,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests UnityPy Pillow
 
-      - name: Run Starward CDN Ripper v2
+      - name: Run Starward Ripper v3 Raw (Body + Shared Head/Eye)
         env:
           KEYWORDS: ${{ github.event.inputs.keywords }}
+          INCLUDE_HEAD: ${{ github.event.inputs.include_head }}
+          SKIP_EFFECTS: ${{ github.event.inputs.skip_effects }}
           CDN_HOST: ${{ github.event.inputs.cdn_host }}
-          CATEGORIES: ${{ github.event.inputs.categories }}
           SCAN_SPAN: ${{ github.event.inputs.scan_span }}
           MAX_BUNDLES: ${{ github.event.inputs.max_bundles }}
-          SKIP_EFFECTS: ${{ github.event.inputs.skip_effects }}
         run: python scripts/rip_starward.py
 
-      - name: Publish to GitHub Release (Bypass Artifact Limit)
+      - name: Publish v3 Raw ZIP to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="rip-${{ github.run_number }}-${{ github.run_id }}"
-          TITLE="Starward Rip v2 #${{ github.run_number }} (${{ github.event.inputs.keywords }})"
+          TAG="rip-v3-${{ github.run_number }}-${{ github.run_id }}"
+          TITLE="Starward Rip v3 Raw #${{ github.run_number }} (${{ github.event.inputs.keywords }} + head)"
           gh release create "$TAG" "$RIP_ZIP" "rip_out/report.txt" \
             --title "$TITLE" \
-            --notes "Target: ${{ github.event.inputs.keywords }} | CDN: ${{ github.event.inputs.cdn_host }} | ${RIP_SUMMARY}" \
+            --notes "Raw Release (no PMX) | Target: ${{ github.event.inputs.keywords }} | head=${{ github.event.inputs.include_head }} | ${RIP_SUMMARY}" \
             --latest
