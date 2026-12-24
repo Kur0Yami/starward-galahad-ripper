@@ -1,0 +1,66 @@
+name: Starward Rip to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      keywords:
+        description: "Filter karakter (pisahkan koma)"
+        required: true
+        default: "galahad,jialahade,galaha"
+      cdn_host:
+        description: "Host CDN Starward"
+        required: true
+        default: "cdn-xzy-cp.shengtiangames.com"
+      categories:
+        description: "Kategori manifest (CharacterMesh,Art3D,AnimationPacket)"
+        required: true
+        default: "CharacterMesh,Art3D"
+      scan_span:
+        description: "Rentang scan versi (+)"
+        required: true
+        default: "220"
+      max_bundles:
+        description: "Maks bundle diunduh"
+        required: true
+        default: "30"
+
+permissions:
+  contents: write
+
+jobs:
+  rip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests UnityPy Pillow
+
+      - name: Run Starward CDN Ripper
+        env:
+          KEYWORDS: ${{ github.event.inputs.keywords }}
+          CDN_HOST: ${{ github.event.inputs.cdn_host }}
+          CATEGORIES: ${{ github.event.inputs.categories }}
+          SCAN_SPAN: ${{ github.event.inputs.scan_span }}
+          MAX_BUNDLES: ${{ github.event.inputs.max_bundles }}
+        run: python scripts/rip_starward.py
+
+      - name: Publish to GitHub Release (Bypass Artifact Limit)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="rip-${{ github.run_number }}-${{ github.run_id }}"
+          TITLE="Starward Rip #${{ github.run_number }} (${{ github.event.inputs.keywords }})"
+          gh release create "$TAG" "$RIP_ZIP" "rip_out/report.txt" \
+            --title "$TITLE" \
+            --notes "Target: ${{ github.event.inputs.keywords }} | CDN: ${{ github.event.inputs.cdn_host }} | ${RIP_SUMMARY}" \
+            --latest
