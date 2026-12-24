@@ -1,0 +1,55 @@
+name: Build Galahad v3 (Full Body + Head + Release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "URL ZIP Release hasil Rip tubuh/senjata"
+        required: true
+        default: "https://github.com/Kur0Yami/starward-galahad-ripper/releases/download/rip-2-51475991369/starward_galahadblack_galahadwhite.zip"
+
+permissions:
+  contents: write
+
+jobs:
+  build-v3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests UnityPy Pillow
+
+      - name: Build Galahad v3 PMX (Body + Head + Eye + Separate Weapons)
+        env:
+          ZIP_URL: ${{ github.event.inputs.zip_url }}
+        run: python scripts/build_pmx_v3.py
+
+      - name: Commit & Push models/ to Repo Root
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add models/
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan pada models/."
+          else
+            git commit -m "Update Galahad Black & White to v3 (full body + shared head/eye)"
+            git push
+          fi
+
+      - name: Publish v3 ZIP to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v3-${{ github.run_number }}-${{ github.run_id }}"
+          gh release create "$TAG" "$V3_ZIP" "_pmx_v3_work/v3_report.txt" \
+            --title "Starward Galahad v3 Full PMX #${{ github.run_number }}" \
+            --notes "Full Body + Shared female01 Head/Eye + Separate Weapons (Black & White)" \
+            --latest
