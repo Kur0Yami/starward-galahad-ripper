@@ -1,0 +1,75 @@
+name: Rip Galahad Face Deps & Auto-Composite
+
+on:
+  workflow_dispatch:
+    inputs:
+      galahad_zip_url:
+        description: "URL release zip Galahad v4 (.bundle decrypted)"
+        required: true
+        default: "https://github.com/Kur0Yami/starward-galahad-ripper/releases/download/rip-v4-4-51571845544/starward_galahadblack_galahadwhite_with_head_bundles_v4.zip"
+      art3d_version:
+        description: "Versi manifest Art3D_*.bytes"
+        required: true
+        default: "470"
+      material_filter:
+        description: "Filter nama material wajah (kosongkan = semua)"
+        required: false
+        default: "galahad"
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-and-composite:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y p7zip-full
+          python -m pip install --upgrade pip
+          pip install UnityPy Pillow numpy
+
+      - name: Download Galahad v4 bundles & Art3D manifest
+        env:
+          ZIP_URL: ${{ github.event.inputs.galahad_zip_url }}
+          ART_VER: ${{ github.event.inputs.art3d_version }}
+        run: |
+          mkdir -p work/bundles work/out
+          curl -fL "$ZIP_URL" -o work/galahad_v4.zip
+          7z x work/galahad_v4.zip -owork/bundles -y
+          curl -fL "https://cdn-xzy-cp.shengtiangames.com/Art3D/Art3D_${ART_VER}.bytes" -o "work/Art3D_${ART_VER}.bytes" || \
+            curl -fL "https://twx-cdn-xzy-cp.t1degames.com/Art3D/Art3D_${ART_VER}.bytes" -o "work/Art3D_${ART_VER}.bytes"
+
+      - name: Resolve missing CAB dependencies & composite face textures
+        env:
+          ART_VER: ${{ github.event.inputs.art3d_version }}
+          MAT_FILTER: ${{ github.event.inputs.material_filter }}
+        run: |
+          python resolve_and_composite_face.py \
+            --bundles-dir work/bundles \
+            --out-dir work/out \
+            --filter "$MAT_FILTER" \
+            --manifest "work/Art3D_${ART_VER}.bytes" \
+            --fetch-cdn | tee work/out/report.txt
+
+      - name: Package output ZIP
+        run: |
+          7z a -tzip -mx=5 "galahad_face_composited_${{ github.run_id }}.zip" ./work/out/* ./work/bundles/decrypted_bundles/_resolved_deps/* 2>/dev/null || \
+          7z a -tzip -mx=5 "galahad_face_composited_${{ github.run_id }}.zip" ./work/out/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "galahad-face-${{ github.run_id }}" \
+            "galahad_face_composited_${{ github.run_id }}.zip" \
+            --title "Galahad Face Deps & Composite (${{ github.run_id }})" \
+            --notes "Auto-resolved missing CAB- dependencies + composited face textures from Art3D_${{ github.event.inputs.art3d_version }}."
