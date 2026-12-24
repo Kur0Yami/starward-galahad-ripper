@@ -1,4 +1,4 @@
-name: Starward Rip Towa Yorumi (.bundle + FBX/PNG)
+name: Starward Rip Towa Yorumi (.bundle + FBX/OBJ/PNG)
 
 on:
   workflow_dispatch:
@@ -218,16 +218,19 @@ jobs:
           $ErrorActionPreference = "Continue"
           $bundlesDir = "$env:RUNNER_TEMP\towa_work\bundles\decrypted_bundles"
           $outDir = "$env:RUNNER_TEMP\towa_out"
-          New-Item -ItemType Directory -Force -Path "$outDir\fbx_animator", "$outDir\fbx_split", "$outDir\textures_png" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$outDir\fbx_animator", "$outDir\fbx_split", "$outDir\mesh_obj", "$outDir\textures_png" | Out-Null
           $scale = if ([string]::IsNullOrWhiteSpace($env:SCALE_FACTOR)) { "1" } else { $env:SCALE_FACTOR.Trim() }
           & $env:ASCLI_EXE $bundlesDir -m info --decompress-to-disk --log-level info 2>&1 | Tee-Object -FilePath "$outDir\info_report.txt"
           & $env:ASCLI_EXE $bundlesDir -m animator -o "$outDir\fbx_animator" -r --decompress-to-disk --fbx-scale-factor $scale --fbx-animation skip --fbx-dump-materials --log-level warning 2>&1 | Tee-Object -FilePath "$outDir\log_animator.txt"
           & $env:ASCLI_EXE $bundlesDir -m splitObjects -o "$outDir\fbx_split" -r --decompress-to-disk --fbx-scale-factor $scale --fbx-dump-materials --log-level warning 2>&1 | Tee-Object -FilePath "$outDir\log_split.txt"
+          & $env:ASCLI_EXE $bundlesDir -t mesh -o "$outDir\mesh_obj" -r --decompress-to-disk --log-level warning 2>&1 | Tee-Object -FilePath "$outDir\log_mesh.txt"
           & $env:ASCLI_EXE $bundlesDir -t tex2d --image-format png -g fileName -o "$outDir\textures_png" -r --decompress-to-disk --log-level warning 2>&1 | Tee-Object -FilePath "$outDir\log_textures.txt"
           $fbxCount = (Get-ChildItem -Path $outDir -Recurse -Filter "*.fbx" -ErrorAction SilentlyContinue).Count
+          $objCount = (Get-ChildItem -Path $outDir -Recurse -Filter "*.obj" -ErrorAction SilentlyContinue).Count
           $pngCount = (Get-ChildItem -Path $outDir -Recurse -Filter "*.png" -ErrorAction SilentlyContinue).Count
-          "Exported FBX: $fbxCount`nExported PNG: $pngCount`nSource tag: ${{ needs.rip_bundles.outputs.release_tag }}" | Out-File -FilePath "$outDir\export_report.txt" -Encoding utf8
+          "Exported FBX: $fbxCount`nExported OBJ: $objCount`nExported PNG: $pngCount`nSource tag: ${{ needs.rip_bundles.outputs.release_tag }}" | Out-File -FilePath "$outDir\export_report.txt" -Encoding utf8
           "FBX_COUNT=$fbxCount" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OBJ_COUNT=$objCount" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PNG_COUNT=$pngCount" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Upload Hasil FBX + PNG ke GitHub Release
@@ -240,4 +243,4 @@ jobs:
           $tag = "export-towa-fbx-${{ github.run_id }}"
           $zipOut = "$env:RUNNER_TEMP\starward_towa_fbx_png_${{ github.run_id }}.zip"
           7z a -tzip -mx=5 $zipOut "$outDir\*"
-          gh release create $tag $zipOut "$outDir\export_report.txt" --repo "${{ github.repository }}" --title "Starward Towa Yorumi FBX + PNG #${{ github.run_number }}" --notes "FBX=$env:FBX_COUNT | PNG=$env:PNG_COUNT | Source=${{ needs.rip_bundles.outputs.release_tag }}"
+          gh release create $tag $zipOut "$outDir\export_report.txt" --repo "${{ github.repository }}" --title "Starward Towa Yorumi FBX + PNG #${{ github.run_number }}" --notes "FBX=$env:FBX_COUNT | OBJ=$env:OBJ_COUNT | PNG=$env:PNG_COUNT | Source=${{ needs.rip_bundles.outputs.release_tag }}"
