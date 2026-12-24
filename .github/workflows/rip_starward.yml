@@ -6,7 +6,7 @@ on:
       keywords:
         description: "Filter karakter (pisahkan koma)"
         required: true
-        default: "galahad,jialahade,galaha"
+        default: "galahadblack,galahadwhite"
       cdn_host:
         description: "Host CDN Starward"
         required: true
@@ -22,7 +22,11 @@ on:
       max_bundles:
         description: "Maks bundle diunduh"
         required: true
-        default: "30"
+        default: "40"
+      skip_effects:
+        description: "Lewati efek partikel (1=ya, 0=tidak)"
+        required: true
+        default: "1"
 
 permissions:
   contents: write
@@ -45,13 +49,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests UnityPy Pillow
 
-      - name: Run Starward CDN Ripper
+      - name: Run Starward CDN Ripper v2
         env:
           KEYWORDS: ${{ github.event.inputs.keywords }}
           CDN_HOST: ${{ github.event.inputs.cdn_host }}
           CATEGORIES: ${{ github.event.inputs.categories }}
           SCAN_SPAN: ${{ github.event.inputs.scan_span }}
           MAX_BUNDLES: ${{ github.event.inputs.max_bundles }}
+          SKIP_EFFECTS: ${{ github.event.inputs.skip_effects }}
         run: python scripts/rip_starward.py
 
       - name: Publish to GitHub Release (Bypass Artifact Limit)
@@ -59,7 +64,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="rip-${{ github.run_number }}-${{ github.run_id }}"
-          TITLE="Starward Rip #${{ github.run_number }} (${{ github.event.inputs.keywords }})"
+          TITLE="Starward Rip v2 #${{ github.run_number }} (${{ github.event.inputs.keywords }})"
           gh release create "$TAG" "$RIP_ZIP" "rip_out/report.txt" \
             --title "$TITLE" \
             --notes "Target: ${{ github.event.inputs.keywords }} | CDN: ${{ github.event.inputs.cdn_host }} | ${RIP_SUMMARY}" \
