@@ -1,0 +1,243 @@
+name: Starward Rip Towa Yorumi (.bundle + FBX/PNG)
+
+on:
+  workflow_dispatch:
+    inputs:
+      keywords:
+        description: "Filter bundle (default: towa)"
+        required: true
+        default: "towa"
+      include_head:
+        description: "Sertakan shared unit_head_female01 dari Art3D (1=ya, 0=tidak)"
+        required: true
+        default: "1"
+      skip_effects:
+        description: "Lewati efek partikel (1=ya, 0=tidak)"
+        required: true
+        default: "1"
+      export_fbx_png:
+        description: "Lanjut ekspor FBX + PNG via AssetStudioModCLI"
+        type: boolean
+        default: true
+      fbx_scale_factor:
+        description: "FBX scale factor"
+        required: false
+        default: "1"
+      cdn_host:
+        description: "Host CDN Starward"
+        required: true
+        default: "cdn-xzy-cp.shengtiangames.com"
+
+permissions:
+  contents: write
+
+jobs:
+  rip_bundles:
+    name: 1. Download & Decrypt .bundle (Towa)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      release_tag: ${{ steps.publish.outputs.tag }}
+      zip_name: ${{ steps.rip.outputs.zip_name }}
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install requests
+        run: pip install -q requests
+
+      - name: Scan CDN, Unduh & Dekripsi Bundle Towa
+        id: rip
+        env:
+          CDN_HOST: ${{ inputs.cdn_host }}
+          KEYWORDS: ${{ inputs.keywords }}
+          INCLUDE_HEAD: ${{ inputs.include_head }}
+          SKIP_EFFECTS: ${{ inputs.skip_effects }}
+        run: |
+          python3 - << 'EOF'
+          import concurrent.futures, os, re, struct, zipfile
+          from pathlib import Path
+          import requests
+
+          CDN_HOST = os.environ.get("CDN_HOST", "cdn-xzy-cp.shengtiangames.com").strip()
+          KEYWORDS = [k.strip().lower() for k in os.environ.get("KEYWORDS", "towa").split(",") if k.strip()]
+          INCLUDE_HEAD = os.environ.get("INCLUDE_HEAD", "1").strip() in ("1", "true", "True", "yes")
+          SKIP_EFFECTS = os.environ.get("SKIP_EFFECTS", "1").strip() in ("1", "true", "True", "yes")
+          SCAN_RANGES = {"CharacterMesh": (240, 360), "Art3D": (455, 560)}
+
+          OUT = Path("rip_out")
+          DIR_MAN, DIR_RAW = OUT / "manifests", OUT / "decrypted_bundles"
+          for d in (DIR_MAN, DIR_RAW): d.mkdir(parents=True, exist_ok=True)
+
+          SESSION = requests.Session()
+          SESSION.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
+
+          def xor_decrypt_tail16(data: bytes):
+              if data[:7] == b"UnityFS": return data, "plain_unityfs"
+              if len(data) <= 16: return data, "too_short"
+              key, body = data[-16:], data[:-16]
+              dec = bytes(b ^ key[i & 15] for i, b in enumerate(body))
+              if dec[:7] == b"UnityFS": return dec, "xor_tail16_stripped"
+              dec_full = bytes(b ^ key[i & 15] for i, b in enumerate(data))
+              if dec_full[:7] == b"UnityFS": return dec_full, "xor_tail16_full"
+              return dec, "xor_tail16_unknown_header"
+
+          def check_ver(args):
+              cat, ver = args
+              url = f"https://{CDN_HOST}/Bundles/Android/{cat}/{ver}/{cat}_{ver}.bytes"
+              try:
+                  r = SESSION.head(url, timeout=6, allow_redirects=True)
+                  if r.status_code == 200: return ver, url
+              except Exception: pass
+              return None
+
+          def find_latest(cat):
+              lo, hi = SCAN_RANGES[cat]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                  found = sorted(r for r in ex.map(check_ver, [(cat, v) for v in range(lo, hi + 1)]) if r)
+              return found[-1] if found else (None, None)
+
+          def parse_entries(data):
+              entries, seen = [], set()
+              for m in re.finditer(rb"([a-zA-Z0-9_./\\-]{6,220}\.bundle)", data):
+                  nb, st, ed = m.group(1), m.start(1), m.end(1)
+                  if st < 2 or ed + 56 > len(data): continue
+                  if struct.unpack_from("<H", data, st - 2)[0] != len(nb): continue
+                  if struct.unpack_from("<H", data, ed + 4)[0] != 32: continue
+                  fhash_b = data[ed + 6 : ed + 38]
+                  if not re.fullmatch(rb"[0-9a-f]{32}", fhash_b): continue
+                  if struct.unpack_from("<H", data, ed + 38)[0] != 8: continue
+                  bn, fh = nb.decode("ascii", "ignore"), fhash_b.decode("ascii")
+                  if (bn, fh) not in seen:
+                      seen.add((bn, fh))
+                      entries.append((bn, fh))
+              return entries
+
+          report = [f"Starward Rip Report | keywords={KEYWORDS} | head={INCLUDE_HEAD}", ""]
+          total_dl, total_bytes = 0, 0
+          for cat in ("CharacterMesh", "Art3D"):
+              ver, url = find_latest(cat)
+              if not ver:
+                  report.append(f"[{cat}] Tidak ada manifest HTTP 200.")
+                  continue
+              raw_man = SESSION.get(url, timeout=60).content
+              (DIR_MAN / f"{cat}_{ver}.bytes").write_bytes(raw_man)
+              entries = parse_entries(raw_man)
+              matched, kw_hits = [], 0
+              for bn, fh in entries:
+                  low = bn.lower()
+                  is_kw = any(k in low for k in KEYWORDS)
+                  is_head = INCLUDE_HEAD and (cat == "Art3D") and ("unit_head_female01_" in low)
+                  if not (is_kw or is_head): continue
+                  if is_kw and not is_head and SKIP_EFFECTS and any(x in low for x in ("effectprefabs", "effect_skill", "effect_trail", "effect_transition", "bullets_")): continue
+                  if is_kw: kw_hits += 1
+                  matched.append((bn, fh))
+              report.append(f"[{cat}] v{ver} | total={len(entries)} | matched={len(matched)} (keyword_hits={kw_hits})")
+              for bn, fh in sorted(matched):
+                  resp = SESSION.get(f"https://{CDN_HOST}/Bundles/Android/{cat}/{ver}/{fh}.bundle", timeout=60)
+                  if resp.status_code != 200:
+                      report.append(f"  MISS HTTP {resp.status_code}: {bn}")
+                      continue
+                  dec, mode = xor_decrypt_tail16(resp.content)
+                  safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", bn)
+                  (DIR_RAW / f"{cat}_{ver}__{safe_name}").write_bytes(dec)
+                  total_dl += 1; total_bytes += len(dec)
+                  report.append(f"  OK: {bn} ({len(dec)/1024:.1f} KB, {mode}, UnityFS={dec[:7] == b'UnityFS'})")
+              report.append("")
+
+          mb = total_bytes / (1024 * 1024)
+          report.append(f"SUMMARY: bundles={total_dl}, total_size={mb:.2f} MB")
+          (OUT / "report.txt").write_text("\n".join(report), encoding="utf-8")
+          print("\n".join(report))
+
+          kw_slug = re.sub(r"[^a-z0-9]+", "_", "_".join(KEYWORDS)).strip("_") or "towa"
+          zip_name = f"starward_{kw_slug}_bundles.zip"
+          with zipfile.ZipFile(zip_name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for p in OUT.rglob("*"):
+                  if p.is_file(): zf.write(p, p.relative_to(OUT))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"zip_name={zip_name}\n")
+          EOF
+
+      - name: Upload Release .bundle ZIP
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP_NAME: ${{ steps.rip.outputs.zip_name }}
+        run: |
+          TAG="rip-towa-${{ github.run_number }}-${{ github.run_id }}"
+          gh release create "$TAG" "$ZIP_NAME" "rip_out/report.txt" --repo "${{ github.repository }}" --title "Starward Towa Yorumi Bundles #${{ github.run_number }}" --notes "Decrypted UnityFS .bundle untuk '${{ inputs.keywords }}' (include_head=${{ inputs.include_head }})."
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  export_fbx_png:
+    name: 2. Export FBX & PNG (AssetStudioModCLI)
+    needs: rip_bundles
+    if: ${{ inputs.export_fbx_png }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Unduh AssetStudioModCLI v0.20.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = "$env:RUNNER_TEMP\ascli"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zipPath = "$env:RUNNER_TEMP\ascli.zip"
+          $url = "https://github.com/aelurum/AssetStudioMod/releases/download/v0.20.0/AssetStudioModCLI_net472_win32_64.zip"
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/aelurum/AssetStudioMod/releases/latest" -Headers @{ "User-Agent" = "starward-towa-ripper" }
+            $asset = $rel.assets | Where-Object { $_.name -like "AssetStudioModCLI_net472_win*.zip" } | Select-Object -First 1
+            if ($asset) { $url = $asset.browser_download_url }
+          } catch {}
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Path $zipPath -DestinationPath $dir -Force
+          $exe = Get-ChildItem -Path $dir -Recurse -Filter "AssetStudioModCLI.exe" | Select-Object -First 1
+          if (-not $exe) { throw "AssetStudioModCLI.exe tidak ditemukan." }
+          "ASCLI_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Ambil ZIP .bundle dari Job 1
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SRC_TAG: ${{ needs.rip_bundles.outputs.release_tag }}
+          ZIP_NAME: ${{ needs.rip_bundles.outputs.zip_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $work = "$env:RUNNER_TEMP\towa_work"
+          New-Item -ItemType Directory -Force -Path "$work\bundles" | Out-Null
+          gh release download $env:SRC_TAG --repo "${{ github.repository }}" --pattern "$env:ZIP_NAME" --dir $work
+          Expand-Archive -Path "$work\$env:ZIP_NAME" -DestinationPath "$work\bundles" -Force
+
+      - name: Ekspor Animator FBX, Split Objects FBX & Textures PNG
+        shell: pwsh
+        env:
+          SCALE_FACTOR: ${{ inputs.fbx_scale_factor }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $bundlesDir = "$env:RUNNER_TEMP\towa_work\bundles\decrypted_bundles"
+          $outDir = "$env:RUNNER_TEMP\towa_out"
+          New-Item -ItemType Directory -Force -Path "$outDir\fbx_animator", "$outDir\fbx_split", "$outDir\textures_png" | Out-Null
+          $scale = if ([string]::IsNullOrWhiteSpace($env:SCALE_FACTOR)) { "1" } else { $env:SCALE_FACTOR.Trim() }
+          & $env:ASCLI_EXE $bundlesDir -m info --decompress-to-disk --log-level info 2>&1 | Tee-Object -FilePath "$outDir\info_report.txt"
+          & $env:ASCLI_EXE $bundlesDir -m animator -o "$outDir\fbx_animator" -r --decompress-to-disk --fbx-scale-factor $scale --fbx-animation skip --fbx-dump-materials --log-level warning 2>&1 | Tee-Object -FilePath "$outDir\log_animator.txt"
+          & $env:ASCLI_EXE $bundlesDir -m splitObjects -o "$outDir\fbx_split" -r --decompress-to-disk --fbx-scale-factor $scale --fbx-dump-materials --log-level warning 2>&1 | Tee-Object -FilePath "$outDir\log_split.txt"
+          & $env:ASCLI_EXE $bundlesDir -t tex2d --image-format png -g fileName -o "$outDir\textures_png" -r --decompress-to-disk --log-level warning 2>&1 | Tee-Object -FilePath "$outDir\log_textures.txt"
+          $fbxCount = (Get-ChildItem -Path $outDir -Recurse -Filter "*.fbx" -ErrorAction SilentlyContinue).Count
+          $pngCount = (Get-ChildItem -Path $outDir -Recurse -Filter "*.png" -ErrorAction SilentlyContinue).Count
+          "Exported FBX: $fbxCount`nExported PNG: $pngCount`nSource tag: ${{ needs.rip_bundles.outputs.release_tag }}" | Out-File -FilePath "$outDir\export_report.txt" -Encoding utf8
+          "FBX_COUNT=$fbxCount" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PNG_COUNT=$pngCount" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload Hasil FBX + PNG ke GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = "$env:RUNNER_TEMP\towa_out"
+          $tag = "export-towa-fbx-${{ github.run_id }}"
+          $zipOut = "$env:RUNNER_TEMP\starward_towa_fbx_png_${{ github.run_id }}.zip"
+          7z a -tzip -mx=5 $zipOut "$outDir\*"
+          gh release create $tag $zipOut "$outDir\export_report.txt" --repo "${{ github.repository }}" --title "Starward Towa Yorumi FBX + PNG #${{ github.run_number }}" --notes "FBX=$env:FBX_COUNT | PNG=$env:PNG_COUNT | Source=${{ needs.rip_bundles.outputs.release_tag }}"
