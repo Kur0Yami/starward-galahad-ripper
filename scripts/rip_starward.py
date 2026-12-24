@@ -6,14 +6,13 @@ import zipfile
 from pathlib import Path
 
 import requests
-import UnityPy
 
 CDN_HOST = os.environ.get("CDN_HOST", "cdn-xzy-cp.shengtiangames.com").strip()
 KEYWORDS = [k.strip().lower() for k in os.environ.get("KEYWORDS", "galahadblack,galahadwhite").split(",") if k.strip()]
 INCLUDE_HEAD = os.environ.get("INCLUDE_HEAD", "1").strip() in ("1", "true", "True", "yes")
 SKIP_EFFECTS = os.environ.get("SKIP_EFFECTS", "1").strip() in ("1", "true", "True", "yes")
 SCAN_SPAN = max(20, min(600, int(os.environ.get("SCAN_SPAN", "220"))))
-MAX_BUNDLES = max(1, min(200, int(os.environ.get("MAX_BUNDLES", "80"))))
+MAX_BUNDLES = max(1, min(200, int(os.environ.get("MAX_BUNDLES", "100"))))
 
 CATEGORIES = ["CharacterMesh", "Art3D"]
 BASE_START = {
@@ -24,10 +23,7 @@ BASE_START = {
 OUT = Path("rip_out")
 DIR_MAN = OUT / "manifests"
 DIR_RAW = OUT / "decrypted_bundles"
-DIR_MESH = OUT / "meshes_obj"
-DIR_TEX = OUT / "textures_png"
-DIR_TXT = OUT / "text_assets"
-for d in (DIR_MAN, DIR_RAW, DIR_MESH, DIR_TEX, DIR_TXT):
+for d in (DIR_MAN, DIR_RAW):
     d.mkdir(parents=True, exist_ok=True)
 
 SESSION = requests.Session()
@@ -35,6 +31,7 @@ SESSION.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)
 
 
 def xor_decrypt_tail16(data: bytes):
+    """Decrypt Starward YooAsset bundle using last 16 bytes as XOR key."""
     if data[:7] == b"UnityFS":
         return data, "plain_unityfs"
     if len(data) <= 16:
@@ -108,46 +105,9 @@ def parse_yooasset_entries(data: bytes):
     return entries
 
 
-def extract_unity_assets(bundle_bytes: bytes, tag: str, report_lines: list):
-    mc = tc = xc = 0
-    try:
-        env = UnityPy.load(bundle_bytes)
-    except Exception as e:
-        report_lines.append(f"    [UnityPy ERROR] {tag}: {e}")
-        return mc, tc, xc
-
-    for obj in env.objects:
-        t = obj.type.name
-        try:
-            if t == "Mesh":
-                d = obj.read()
-                name = re.sub(r"[^A-Za-z0-9_.-]+", "_", getattr(d, "m_Name", None) or f"mesh_{obj.path_id}")
-                (DIR_MESH / f"{tag}__{name}.obj").write_text(d.export(), encoding="utf-8", errors="ignore")
-                mc += 1
-            elif t == "Texture2D":
-                d = obj.read()
-                name = re.sub(r"[^A-Za-z0-9_.-]+", "_", getattr(d, "m_Name", None) or f"tex_{obj.path_id}")
-                img = d.image
-                if img is not None:
-                    img.save(DIR_TEX / f"{tag}__{name}.png")
-                    tc += 1
-            elif t == "TextAsset":
-                d = obj.read()
-                name = re.sub(r"[^A-Za-z0-9_.-]+", "_", getattr(d, "m_Name", None) or f"txt_{obj.path_id}")
-                raw = d.m_Script
-                if isinstance(raw, str):
-                    (DIR_TXT / f"{tag}__{name}.txt").write_text(raw, encoding="utf-8", errors="ignore")
-                else:
-                    (DIR_TXT / f"{tag}__{name}.bin").write_bytes(bytes(raw))
-                xc += 1
-        except Exception as e:
-            report_lines.append(f"    [OBJ ERROR] {tag} ({t} {obj.path_id}): {e}")
-    return mc, tc, xc
-
-
 def main():
     report = [
-        "Starward Rip Report (v3 Raw Release + Shared female01 Head/Eye)",
+        "Starward Rip Report (v4 Original Decrypted .bundle Only)",
         f"CDN_HOST: {CDN_HOST}",
         f"KEYWORDS: {KEYWORDS}",
         f"INCLUDE_HEAD: {INCLUDE_HEAD}",
@@ -156,13 +116,14 @@ def main():
         "",
     ]
 
-    total_dl = total_mesh = total_tex = 0
+    total_dl = 0
+    total_bytes = 0
 
     for cat in CATEGORIES:
         print(f"[*] Scanning latest manifest for {cat}...")
         latest_ver, latest_url, all_vers = find_latest_manifest(cat)
         if not latest_ver:
-            report.append(f"[{cat}] Tidak ada manifest HTTP 200 di rentang scan.")
+            report.append(f"[{cat}] Tidak ada manifest HTTP 200.")
             continue
 
         msg = f"[{cat}] Versi terbaru: {latest_ver} (ditemukan {len(all_vers)} versi) -> {latest_url}"
@@ -188,7 +149,6 @@ def main():
         report.append(f"  Header: {raw_man[:12]!r} | Total parsed: {len(entries)} | Matched: {len(matched)}")
         print(f"  Parsed {len(entries)}, matched {len(matched)}")
 
-        # Prioritize character meshes & head models first
         def sort_key(item):
             bn = item["bundle_name"].lower()
             if "meshes" in bn:
@@ -215,34 +175,35 @@ def main():
                     continue
                 dec_b, bmode = xor_decrypt_tail16(resp.content)
                 safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", bname)
-                (DIR_RAW / f"{cat}_{latest_ver}__{safe_name}").write_bytes(dec_b)
+                out_file = DIR_RAW / f"{cat}_{latest_ver}__{safe_name}"
+                out_file.write_bytes(dec_b)
                 total_dl += 1
-                mc, tc, xc = extract_unity_assets(dec_b, f"{cat}__{safe_name}", report)
-                total_mesh += mc
-                total_tex += tc
-                report.append(f"    OK: {bname} ({len(resp.content)}B, {bmode}) -> meshes={mc}, tex={tc}, txt={xc}")
+                total_bytes += len(dec_b)
+                is_unityfs = dec_b[:7] == b"UnityFS"
+                report.append(f"    OK: {bname} ({len(dec_b)}B, {bmode}, UnityFS={is_unityfs})")
             except Exception as ex:
                 report.append(f"    ERR: {bname} -> {ex}")
 
         report.append("")
 
-    report.append(f"SUMMARY: bundles={total_dl}, meshes={total_mesh}, textures={total_tex}")
+    mb = total_bytes / (1024 * 1024)
+    report.append(f"SUMMARY: bundles={total_dl}, total_size={mb:.2f} MB (mode=decrypted_bundle_only)")
     (OUT / "report.txt").write_text("\n".join(report), encoding="utf-8")
 
     kw_slug = re.sub(r"[^a-z0-9]+", "_", "_".join(KEYWORDS)).strip("_") or "starward"
     suffix = "_with_head" if INCLUDE_HEAD else ""
-    zip_name = f"starward_{kw_slug}{suffix}_v3.zip"
+    zip_name = f"starward_{kw_slug}{suffix}_bundles_v4.zip"
     with zipfile.ZipFile(zip_name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for p in OUT.rglob("*"):
             if p.is_file():
                 zf.write(p, p.relative_to(OUT))
 
-    print(f"[+] Done! {zip_name} (bundles={total_dl}, meshes={total_mesh}, textures={total_tex})")
+    print(f"[+] Done! {zip_name} (bundles={total_dl}, size={mb:.2f} MB)")
     gh_env = os.environ.get("GITHUB_ENV")
     if gh_env:
         with open(gh_env, "a", encoding="utf-8") as f:
             f.write(f"RIP_ZIP={zip_name}\n")
-            f.write(f"RIP_SUMMARY=bundles={total_dl}, meshes={total_mesh}, textures={total_tex}\n")
+            f.write(f"RIP_SUMMARY=bundles={total_dl}, size={mb:.2f} MB (original decrypted .bundle)\n")
 
 
 if __name__ == "__main__":
