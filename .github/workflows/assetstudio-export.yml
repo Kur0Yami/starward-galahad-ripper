@@ -1,0 +1,208 @@
+name: AssetStudioModCLI Export (FBX + PNG)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag berisi ZIP .bundle v4 (kosong = otomatis cari terbaru)"
+        required: false
+        default: ""
+      zip_url:
+        description: "URL ZIP langsung (mengabaikan release_tag jika diisi)"
+        required: false
+        default: ""
+      export_animator:
+        description: "Export Animator FBX (rig, tulang, skin weights)"
+        type: boolean
+        default: true
+      export_split:
+        description: "Export Split Objects FBX (cadangan mesh-only)"
+        type: boolean
+        default: true
+      export_textures:
+        description: "Export Textures PNG"
+        type: boolean
+        default: true
+      fbx_dump_materials:
+        description: "Sertakan dump material FBX"
+        type: boolean
+        default: true
+      fbx_scale_factor:
+        description: "FBX scale factor (0.01 - 100)"
+        required: false
+        default: "1"
+      filter_by_name:
+        description: "Filter nama aset (pisah koma, kosong = semua)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  export:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Unduh AssetStudioModCLI v0.20.0 (Windows net472)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\ascli" | Out-Null
+          $zipPath = "$env:RUNNER_TEMP\ascli.zip"
+          $url = "https://github.com/aelurum/AssetStudioMod/releases/download/v0.20.0/AssetStudioModCLI_net472_win32_64.zip"
+          try {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/aelurum/AssetStudioMod/releases/latest" -Headers @{ "User-Agent" = "starward-assetstudio-hub" }
+            $asset = $rel.assets | Where-Object { $_.name -like "AssetStudioModCLI_net472_win*.zip" } | Select-Object -First 1
+            if ($asset) { $url = $asset.browser_download_url }
+          } catch {
+            Write-Host "Pakai fallback v0.20.0: $url"
+          }
+          Write-Host "Download: $url"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Path $zipPath -DestinationPath "$env:RUNNER_TEMP\ascli" -Force
+          $exe = Get-ChildItem -Path "$env:RUNNER_TEMP\ascli" -Recurse -Filter "AssetStudioModCLI.exe" | Select-Object -First 1
+          if (-not $exe) { throw "AssetStudioModCLI.exe tidak ditemukan!" }
+          "ASCLI_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Siap: $($exe.FullName)"
+
+      - name: Unduh ZIP Bundle v4 dari GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_URL: ${{ inputs.zip_url }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $work = "$env:RUNNER_TEMP\starward_work"
+          $bundlesDir = "$work\bundles"
+          New-Item -ItemType Directory -Force -Path $bundlesDir | Out-Null
+          $inZip = "$work\input_bundles.zip"
+
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_URL)) {
+            Write-Host "Download dari URL langsung: $env:INPUT_URL"
+            Invoke-WebRequest -Uri $env:INPUT_URL -OutFile $inZip -UseBasicParsing
+          } else {
+            $tag = $env:INPUT_TAG
+            if ([string]::IsNullOrWhiteSpace($tag)) {
+              Write-Host "Mencari rilis v4 / bundle terbaru di $env:REPO..."
+              $releases = gh release list --repo $env:REPO --limit 25 --json tagName | ConvertFrom-Json
+              $match = $releases | Where-Object { $_.tagName -like "rip-v4*" } | Select-Object -First 1
+              if (-not $match) {
+                $match = $releases | Where-Object { $_.tagName -like "rip-*" } | Select-Object -First 1
+              }
+              if (-not $match) { throw "Tidak ada rilis rip-* ditemukan di repo." }
+              $tag = $match.tagName
+            }
+            Write-Host "Mengambil aset dari tag: $tag"
+            $dlDir = "$work\release_dl"
+            New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+            gh release download $tag --repo $env:REPO --pattern "*.zip" --dir $dlDir
+            $firstZip = Get-ChildItem -Path $dlDir -Filter "*.zip" | Sort-Object Length -Descending | Select-Object -First 1
+            if (-not $firstZip) { throw "Tidak ada file .zip di release $tag" }
+            Copy-Item $firstZip.FullName $inZip -Force
+            "SRC_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+          Write-Host "Mengekstrak input ZIP..."
+          Expand-Archive -Path $inZip -DestinationPath $bundlesDir -Force
+          $bundleCount = (Get-ChildItem -Path $bundlesDir -Recurse -File | Where-Object { $_.Extension -eq ".bundle" }).Count
+          Write-Host "Total file .bundle ditemukan: $bundleCount"
+          "SRC_BUNDLE_COUNT=$bundleCount" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($bundleCount -eq 0) {
+            Write-Warning "Tidak ada file .bundle berekstensi .bundle, AssetStudio tetap mencoba memindai semua file di folder."
+          }
+
+      - name: Jalankan AssetStudioModCLI
+        shell: pwsh
+        env:
+          DO_ANIMATOR: ${{ inputs.export_animator }}
+          DO_SPLIT: ${{ inputs.export_split }}
+          DO_TEX: ${{ inputs.export_textures }}
+          DUMP_MAT: ${{ inputs.fbx_dump_materials }}
+          SCALE_FACTOR: ${{ inputs.fbx_scale_factor }}
+          FILTER_NAME: ${{ inputs.filter_by_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundlesDir = "$env:RUNNER_TEMP\starward_work\bundles"
+          $outDir = "$env:RUNNER_TEMP\starward_out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $commonFilter = @()
+          if (-not [string]::IsNullOrWhiteSpace($env:FILTER_NAME)) {
+            $commonFilter += @("--filter-by-name", $env:FILTER_NAME.Trim())
+          }
+
+          $scale = if ([string]::IsNullOrWhiteSpace($env:SCALE_FACTOR)) { "1" } else { $env:SCALE_FACTOR.Trim() }
+          $matArgs = @()
+          if ($env:DUMP_MAT -eq "true") {
+            $matArgs += "--fbx-dump-materials"
+          }
+
+          Write-Host "=== [1/4] INFO ==="
+          $infoOut = & $env:ASCLI_EXE $bundlesDir -m info --decompress-to-disk --log-level info 2>&1 | Tee-Object -FilePath "$outDir\info_report.txt"
+          Write-Host "Info selesai."
+
+          if ($env:DO_ANIMATOR -eq "true") {
+            Write-Host "=== [2/4] ANIMATOR FBX ==="
+            $animDir = "$outDir\fbx_animator"
+            New-Item -ItemType Directory -Force -Path $animDir | Out-Null
+            $args = @($bundlesDir, "-m", "animator", "-o", $animDir, "-r", "--decompress-to-disk", "--fbx-scale-factor", $scale, "--fbx-animation", "skip", "--log-level", "warning") + $matArgs + $commonFilter
+            & $env:ASCLI_EXE @args 2>&1 | Tee-Object -FilePath "$outDir\log_animator.txt"
+          }
+
+          if ($env:DO_SPLIT -eq "true") {
+            Write-Host "=== [3/4] SPLIT OBJECTS FBX ==="
+            $splitDir = "$outDir\fbx_split"
+            New-Item -ItemType Directory -Force -Path $splitDir | Out-Null
+            $args = @($bundlesDir, "-m", "splitObjects", "-o", $splitDir, "-r", "--decompress-to-disk", "--fbx-scale-factor", $scale, "--log-level", "warning") + $matArgs + $commonFilter
+            & $env:ASCLI_EXE @args 2>&1 | Tee-Object -FilePath "$outDir\log_split.txt"
+          }
+
+          if ($env:DO_TEX -eq "true") {
+            Write-Host "=== [4/4] TEXTURES PNG ==="
+            $texDir = "$outDir\textures_png"
+            New-Item -ItemType Directory -Force -Path $texDir | Out-Null
+            $args = @($bundlesDir, "-t", "tex2d", "--image-format", "png", "-g", "fileName", "-o", $texDir, "-r", "--decompress-to-disk", "--log-level", "warning") + $commonFilter
+            & $env:ASCLI_EXE @args 2>&1 | Tee-Object -FilePath "$outDir\log_textures.txt"
+          }
+
+          $fbxCount = (Get-ChildItem -Path $outDir -Recurse -Filter "*.fbx" -ErrorAction SilentlyContinue).Count
+          $pngCount = (Get-ChildItem -Path $outDir -Recurse -Filter "*.png" -ErrorAction SilentlyContinue).Count
+          $jsonCount = (Get-ChildItem -Path $outDir -Recurse -Filter "*.json" -ErrorAction SilentlyContinue).Count
+          $summary = @(
+            "Starward AssetStudioModCLI Export Report"
+            "Source Tag: $($env:SRC_TAG)"
+            "Input Bundles: $($env:SRC_BUNDLE_COUNT)"
+            "Exported FBX: $fbxCount"
+            "Exported PNG: $pngCount"
+            "Exported JSON/Mat: $jsonCount"
+            "Scale Factor: $scale"
+            "Filter Name: $($env:FILTER_NAME)"
+            "Run ID: ${{ github.run_id }}"
+          )
+          $summary | Out-File -FilePath "$outDir\report.txt" -Encoding utf8
+          Write-Host ($summary -join "`n")
+          "FBX_COUNT=$fbxCount" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PNG_COUNT=$pngCount" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Kemas & Publikasikan ke GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = "$env:RUNNER_TEMP\starward_out"
+          $tag = "export-fbx-${{ github.run_id }}"
+          $zipOut = "$env:RUNNER_TEMP\starward_galahad_fbx_png_${{ github.run_id }}.zip"
+
+          Write-Host "Membuat ZIP hasil..."
+          Compress-Archive -Path "$outDir\*" -DestinationPath $zipOut -CompressionLevel Optimal -Force
+          $zipSizeMB = [math]::Round((Get-Item $zipOut).Length / 1MB, 2)
+
+          $notes = "Export AssetStudioModCLI v0.20.0 (windows-latest)`n- Input bundles: $($env:SRC_BUNDLE_COUNT)`n- FBX: $($env:FBX_COUNT)`n- PNG: $($env:PNG_COUNT)`n- ZIP: $zipSizeMB MB"
+          gh release create $tag $zipOut "$outDir\report.txt" --repo $env:REPO --title "Starward FBX + PNG Export (${{ github.run_id }})" --notes $notes
+          Write-Host "Selesai! Release dibuat: $tag"
