@@ -11,6 +11,10 @@ on:
         description: "Versi manifest Art3D_*.bytes"
         required: true
         default: "470"
+      cdn_host:
+        description: "CDN Host Starward"
+        required: true
+        default: "cdn-xzy-cp.shengtiangames.com"
       material_filter:
         description: "Filter nama material wajah (kosongkan = semua)"
         required: false
@@ -41,16 +45,18 @@ jobs:
         env:
           ZIP_URL: ${{ github.event.inputs.galahad_zip_url }}
           ART_VER: ${{ github.event.inputs.art3d_version }}
+          CDN_HOST: ${{ github.event.inputs.cdn_host }}
         run: |
           mkdir -p work/bundles work/out
           curl -fL "$ZIP_URL" -o work/galahad_v4.zip
           7z x work/galahad_v4.zip -owork/bundles -y
-          curl -fL "https://cdn-xzy-cp.shengtiangames.com/Art3D/Art3D_${ART_VER}.bytes" -o "work/Art3D_${ART_VER}.bytes" || \
-            curl -fL "https://twx-cdn-xzy-cp.t1degames.com/Art3D/Art3D_${ART_VER}.bytes" -o "work/Art3D_${ART_VER}.bytes"
+          curl -fL "https://${CDN_HOST}/Bundles/Android/Art3D/${ART_VER}/Art3D_${ART_VER}.bytes" -o "work/Art3D_${ART_VER}.bytes" || \
+            curl -fL "https://twx-cdn-xzy-cp.t1degames.com/Bundles/Android/Art3D/${ART_VER}/Art3D_${ART_VER}.bytes" -o "work/Art3D_${ART_VER}.bytes"
 
       - name: Resolve missing CAB dependencies & composite face textures
         env:
           ART_VER: ${{ github.event.inputs.art3d_version }}
+          CDN_HOST: ${{ github.event.inputs.cdn_host }}
           MAT_FILTER: ${{ github.event.inputs.material_filter }}
         run: |
           python resolve_and_composite_face.py \
@@ -58,11 +64,13 @@ jobs:
             --out-dir work/out \
             --filter "$MAT_FILTER" \
             --manifest "work/Art3D_${ART_VER}.bytes" \
+            --art-ver "$ART_VER" \
+            --cdn-host "$CDN_HOST" \
             --fetch-cdn | tee work/out/report.txt
 
       - name: Package output ZIP
         run: |
-          7z a -tzip -mx=5 "galahad_face_composited_${{ github.run_id }}.zip" ./work/out/* ./work/bundles/decrypted_bundles/_resolved_deps/* 2>/dev/null || \
+          7z a -tzip -mx=5 "galahad_face_composited_${{ github.run_id }}.zip" ./work/out/* ./work/bundles/_resolved_deps/* 2>/dev/null || \
           7z a -tzip -mx=5 "galahad_face_composited_${{ github.run_id }}.zip" ./work/out/*
 
       - name: Publish GitHub Release
@@ -72,4 +80,4 @@ jobs:
           gh release create "galahad-face-${{ github.run_id }}" \
             "galahad_face_composited_${{ github.run_id }}.zip" \
             --title "Galahad Face Deps & Composite (${{ github.run_id }})" \
-            --notes "Auto-resolved missing CAB- dependencies + composited face textures from Art3D_${{ github.event.inputs.art3d_version }}."
+            --notes "Auto-resolved missing CAB- dependencies + composited face & eye textures from Art3D_${{ github.event.inputs.art3d_version }}."
