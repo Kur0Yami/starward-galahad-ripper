@@ -1,0 +1,54 @@
+name: Rip Shared female01 Head/Eye
+
+on:
+  workflow_dispatch:
+    inputs:
+      art_ver:
+        description: "Versi manifest Art3D"
+        required: true
+        default: "470"
+
+permissions:
+  contents: write
+
+jobs:
+  rip-head:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests UnityPy Pillow
+
+      - name: Rip female01 Head & Eye + Build PMX
+        env:
+          ART_VER: ${{ github.event.inputs.art_ver }}
+        run: python scripts/rip_female01_head.py
+
+      - name: Commit & Push models/female01_head/
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add models/female01_head/
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan pada models/female01_head/."
+          else
+            git commit -m "Add shared female01 head & eye PMX models + textures"
+            git push
+          fi
+
+      - name: Publish Raw Backup to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="head-${{ github.run_number }}-${{ github.run_id }}"
+          gh release create "$TAG" "$HEAD_ZIP" "_head_work/report.txt" \
+            --title "Starward female01 Head/Eye #${{ github.run_number }}" \
+            --notes "Shared female01 head & eye | ${HEAD_SUMMARY}"
