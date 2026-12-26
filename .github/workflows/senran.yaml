@@ -1,0 +1,77 @@
+name: Inspect sk_tools 2.0.7
+
+on:
+  workflow_dispatch:
+    inputs:
+      gdrive_id:
+        description: "Google Drive File ID untuk sk_tools_2.0.7.zip"
+        required: false
+        default: "1vJ9x8rn3OmgGYlfCksJxUHZkkpVzEQ2f"
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip p7zip-full wine64
+          pip install -q gdown
+
+      - name: Ambil & ekstrak sk_tools
+        env:
+          GDRIVE_ID: ${{ github.event.inputs.gdrive_id }}
+        run: |
+          mkdir -p work/sk_tools out
+          if [ -f "tools/sk_tools_2.0.7.zip" ]; then
+            echo "Menggunakan tools/sk_tools_2.0.7.zip dari repo"
+            cp tools/sk_tools_2.0.7.zip work/sk_tools.zip
+          else
+            echo "Download dari Google Drive ID: $GDRIVE_ID"
+            gdown --id "$GDRIVE_ID" -O work/sk_tools.zip
+          fi
+          unzip -l work/sk_tools.zip > out/zip_list.txt
+          unzip -o work/sk_tools.zip -d work/sk_tools
+          find work/sk_tools -maxdepth 4 | sort > out/file_tree.txt
+
+      - name: Scan operator Python addon & CLI exe
+        run: |
+          {
+            echo "=== BLENDER ADDON OPERATORS / PANELS ==="
+            grep -rnE "bl_idname|bl_info|class .*Operator|register\(|def execute|bpy\.ops\." work/sk_tools --include="*.py" || true
+            echo ""
+            echo "=== EXE FILES ==="
+            find work/sk_tools -iname "*.exe" || true
+          } > out/addon_scan.txt
+
+          # Dump isi semua .py kecil untuk mapping API eksak (maks 400KB)
+          tar -czf out/sk_tools_py_sources.tar.gz -C work/sk_tools $(cd work/sk_tools && find . -iname "*.py" -o -iname "*.txt" -o -iname "*.md" -o -iname "*.ini") || true
+
+          # Cek argumen CLI exe (bila ada)
+          EXE_PATH=$(find work/sk_tools -iname "*cat*.exe" | head -n 1)
+          if [ -n "$EXE_PATH" ]; then
+            echo "Menjalankan probe help untuk $EXE_PATH"
+            timeout 15 wine64 "$EXE_PATH" --help > out/cattool_help.txt 2>&1 || true
+            timeout 15 wine64 "$EXE_PATH" -h >> out/cattool_help.txt 2>&1 || true
+            strings "$EXE_PATH" | grep -iE "usage|unpack|repack|extract|pack|\.cat|\.tmd|\.dds|error|drag" | head -n 120 > out/cattool_strings.txt || true
+          fi
+
+      - name: Cetak ringkasan ke log
+        run: |
+          echo "----- FILE TREE -----"
+          cat out/file_tree.txt
+          echo "----- ADDON SCAN -----"
+          head -n 200 out/addon_scan.txt
+          if [ -f out/cattool_strings.txt ]; then
+            echo "----- CATTOOL STRINGS -----"
+            cat out/cattool_strings.txt
+          fi
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sk_tools_inspect
+          path: out/
