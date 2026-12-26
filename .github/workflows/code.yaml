@@ -7,10 +7,14 @@ on:
         description: "Mega.nz URL"
         required: true
         default: "https://mega.nz/file/PLxzmRoS#GDVc8hmCz7Z0i4qkkuylSGTasjYX0BIbgFwNHLRYyFM"
-      keyword:
-        description: "Kode hero (contoh: xx00). Kosongkan dulu untuk cetak mapping"
+      code:
+        description: "Kode hero (Amairo = fm00)"
+        required: true
+        default: "fm00"
+      all_skins:
+        description: "Ambil semua skin? (true = semua 33 folder, false = base 00 saja)"
         required: false
-        default: ""
+        default: "true"
 
 permissions:
   contents: write
@@ -30,13 +34,13 @@ jobs:
           megadl "${{ inputs.mega_url }}" --path /tmp/dl
           ls -lh /tmp/dl
 
-      - name: Print hero mapping and extract
+      - name: Extract hero model and textures
         env:
-          KEYWORD: ${{ inputs.keyword }}
+          CODE: ${{ inputs.code }}
+          ALL_SKINS: ${{ inputs.all_skins }}
         run: |
           python3 - << 'PY'
           import os, re, zipfile
-          from collections import defaultdict
 
           dl_dir = "/tmp/dl"
           out_dir = "/tmp/out"
@@ -45,75 +49,44 @@ jobs:
               raise SystemExit("Tidak ada file .zip di /tmp/dl")
 
           zp = os.path.join(dl_dir, zips[0])
-          keyword = os.environ.get("KEYWORD", "").strip()
+          code = os.environ["CODE"].strip().lower()
+          all_skins = os.environ.get("ALL_SKINS", "true").lower() == "true"
 
-          role_map = defaultdict(set)
-          all_codes = set()
-          pmx_files = []
-          matches = []
+          ext_dir = os.path.join(out_dir, "extracted")
+          os.makedirs(ext_dir, exist_ok=True)
+          count = 0
 
           with zipfile.ZipFile(zp, "r") as z:
-              names = [i.filename for i in z.infolist() if not i.is_dir()]
-              with open(os.path.join(out_dir, "archive_index.txt"), "w", encoding="utf-8") as f:
-                  for n in names:
-                      f.write(n + "\n")
+              for info in z.infolist():
+                  if info.is_dir():
+                      continue
+                  n = info.filename
+                  nl = n.lower()
+                  m = re.match(rf"^compass/animator/{re.escape(code)}_(battle|home)_(\d+)/", nl)
+                  if m and (all_skins or m.group(2) in ("00", "0")):
+                      z.extract(n, ext_dir)
+                      count += 1
+                  elif re.match(rf"^compass/sprite/ui_battle_hero_cutin_{re.escape(code)}_\d+\.png$", nl):
+                      z.extract(n, ext_dir)
+                      count += 1
 
-              for n in names:
-                  if n.lower().endswith(".pmx"):
-                      pmx_files.append(n)
-                  m_dir = re.match(r"^COMPASS/Animator/([a-z0-9]{2}00)_(?:battle|home)_", n)
-                  if m_dir:
-                      code = m_dir.group(1)
-                      all_codes.add(code)
-                      m_tex = re.search(r"/(ch_(attacker|sprinter|gunner|tank)_\d+)", n)
-                      if m_tex:
-                          role_map[m_tex.group(1)].add(code)
-
-                  if keyword and re.search(re.escape(keyword), n, re.IGNORECASE):
-                      matches.append(n)
-
-              print(f"Total files: {len(names)}")
-              print("\n=== PMX FILES ===")
-              for p in pmx_files:
-                  print(" ", p)
-
-              print("\n=== ROLE -> CODE MAPPING (ATTACKER FIRST) ===")
-              for k in sorted(role_map.keys(), key=lambda s: (0 if "attacker" in s else 1, s)):
-                  print(f"  {k} -> {', '.join(sorted(role_map[k]))}")
-
-              print(f"\n=== ALL UNIQUE <code2>00 ({len(all_codes)}) ===")
-              print(" ", ", ".join(sorted(all_codes)))
-
-              if keyword:
-                  print(f"\n=== MATCHES FOR '{keyword}': {len(matches)} ===")
-                  ext_dir = os.path.join(out_dir, "extracted")
-                  os.makedirs(ext_dir, exist_ok=True)
-                  for m in matches:
-                      z.extract(m, ext_dir)
-                  for m in matches[:40]:
-                      print("  MATCH:", m)
+          print(f"Total file terekstrak untuk {code}: {count}")
+          if count == 0:
+              raise SystemExit(f"Tidak ada file yang cocok untuk kode {code}")
           PY
 
-      - name: Zip results
+      - name: Zip result
         run: |
           cd /tmp/out
-          zip -9 archive_index.zip archive_index.txt
-          ls -lh archive_index.zip
-          if [ -d extracted ] && [ "$(ls -A extracted)" ]; then
-            zip -r compass_character.zip extracted
-            ls -lh compass_character.zip
-          fi
+          zip -r "compass_${{ inputs.code }}.zip" extracted
+          ls -lh "compass_${{ inputs.code }}.zip"
 
       - name: Upload to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="compass-${{ github.run_id }}"
-          FILES="/tmp/out/archive_index.zip"
-          if [ -f /tmp/out/compass_character.zip ]; then
-            FILES="$FILES /tmp/out/compass_character.zip"
-          fi
-          gh release create "$TAG" $FILES \
+          TAG="compass-${{ inputs.code }}-${{ github.run_id }}"
+          gh release create "$TAG" "/tmp/out/compass_${{ inputs.code }}.zip" \
             --repo "${{ github.repository }}" \
-            --title "#COMPASS Extract (run ${{ github.run_id }})" \
-            --notes "Extracted via GitHub Actions"
+            --title "#COMPASS ${{ inputs.code }} (run ${{ github.run_id }})" \
+            --notes "Extracted ${{ inputs.code }} (all_skins=${{ inputs.all_skins }})"
