@@ -1,0 +1,218 @@
+name: SKEV PMX to CAT Replace
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_cat_path:
+        description: "Path file .cat asli SKEV di repo (mis: input/base.cat)"
+        required: true
+        default: "input/base.cat"
+        type: string
+      pmx_path:
+        description: "Path file .pmx MMD di repo (mis: input/model.pmx)"
+        required: true
+        default: "input/model.pmx"
+        type: string
+      output_name:
+        description: "Nama file .cat output tanpa ekstensi"
+        required: true
+        default: "replaced_costume"
+        type: string
+      arm_tpose_angle:
+        description: "Sudut angkat lengan A-pose ke T-pose (derajat, 0 untuk skip)"
+        required: false
+        default: "38"
+        type: string
+      use_long_faces:
+        description: "Gunakan 32-bit faces (untuk mesh > 65.535 vertex)"
+        required: false
+        default: false
+        type: boolean
+      weight_mode:
+        description: "Metode transfer weight"
+        required: false
+        default: "data_transfer"
+        type: choice
+        options:
+          - data_transfer
+          - bone_rename
+      sk_tools_zip:
+        description: "Path sk_tools_2.0.7.zip di repo"
+        required: true
+        default: "tools/sk_tools_2.0.7.zip"
+        type: string
+
+jobs:
+  build-skev-cat:
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate required inputs
+        shell: pwsh
+        run: |
+          $checks = @(
+            "${{ inputs.sk_tools_zip }}",
+            "${{ inputs.base_cat_path }}",
+            "${{ inputs.pmx_path }}"
+          )
+          foreach ($f in $checks) {
+            if (-not (Test-Path $f)) {
+              throw "File tidak ditemukan: $f"
+            }
+          }
+          Write-Host "Semua file input ditemukan."
+
+      - name: Cache Blender 2.93.18 portable
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: C:\tools\blender-2.93.18-windows-x64
+          key: blender-2.93.18-win64
+
+      - name: Download Blender 2.93.18 portable
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\tools | Out-Null
+          $url = "https://download.blender.org/release/Blender2.93/blender-2.93.18-windows-x64.zip"
+          Write-Host "Downloading $url ..."
+          Invoke-WebRequest -Uri $url -OutFile C:\tools\blender.zip
+          Expand-Archive -Path C:\tools\blender.zip -DestinationPath C:\tools -Force
+          Remove-Item C:\tools\blender.zip -Force
+
+      - name: Download mmd_tools (Blender 2.93 compatible) & texconv.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\tools\bin | Out-Null
+
+          # mmd_tools (branch dev_test mendukung Blender 2.8 - 2.93)
+          $mmdUrl = "https://github.com/powroupi/blender_mmd_tools/archive/refs/heads/dev_test.zip"
+          Invoke-WebRequest -Uri $mmdUrl -OutFile C:\tools\mmd_tools.zip
+          Expand-Archive -Path C:\tools\mmd_tools.zip -DestinationPath C:\tools\mmd_ext -Force
+          $addonDir = "C:\tools\blender-2.93.18-windows-x64\2.93\scripts\addons"
+          if (Test-Path "$addonDir\mmd_tools") { Remove-Item "$addonDir\mmd_tools" -Recurse -Force }
+          Move-Item -Path "C:\tools\mmd_ext\blender_mmd_tools-dev_test\mmd_tools" -Destination "$addonDir\mmd_tools" -Force
+
+          # texconv.exe dari DirectXTex
+          $texUrl = "https://github.com/microsoft/DirectXTex/releases/latest/download/texconv.exe"
+          Invoke-WebRequest -Uri $texUrl -OutFile C:\tools\bin\texconv.exe
+
+      - name: Extract sk_tools_2.0.7.zip & install io_tmd_tmo addon
+        shell: pwsh
+        run: |
+          $skDir = "C:\tools\sk_tools"
+          if (Test-Path $skDir) { Remove-Item $skDir -Recurse -Force }
+          Expand-Archive -Path "${{ inputs.sk_tools_zip }}" -DestinationPath $skDir -Force
+
+          $addonDir = "C:\tools\blender-2.93.18-windows-x64\2.93\scripts\addons"
+          if (Test-Path "$addonDir\io_tmd_tmo") { Remove-Item "$addonDir\io_tmd_tmo" -Recurse -Force }
+          Copy-Item -Path "$skDir\blender2.8+ addon\io_tmd_tmo" -Destination "$addonDir\io_tmd_tmo" -Recurse -Force
+
+          Write-Host "Isi cat_tool:"
+          Get-ChildItem "$skDir\cat_tool"
+
+      - name: Unpack base.cat using catalog.exe
+        shell: pwsh
+        run: |
+          $work = "${{ github.workspace }}\work"
+          New-Item -ItemType Directory -Force -Path "$work\base_cat" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$work\out_pack" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$work\tex_dds" | Out-Null
+
+          $baseCat = Join-Path $work "base_cat\base.cat"
+          Copy-Item -Path "${{ inputs.base_cat_path }}" -Destination $baseCat -Force
+
+          Push-Location "$work\base_cat"
+          & "C:\tools\sk_tools\cat_tool\catalog.exe" $baseCat
+          Pop-Location
+
+          Write-Host "Hasil unpack base.cat:"
+          Get-ChildItem "$work\base_cat" -Recurse | Select-Object FullName, Length
+
+          $tmds = Get-ChildItem "$work\base_cat" -Recurse -Filter "*.tmd"
+          if ($tmds.Count -eq 0) {
+            throw "Tidak ditemukan file .tmd setelah unpack base.cat!"
+          }
+          "BASE_TMD=$($tmds[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BASE_DIR=$($tmds[0].DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Run headless Blender 2.93 (PMX -> T-pose -> Weight -> Export TMD)
+        shell: pwsh
+        run: |
+          $blender = "C:\tools\blender-2.93.18-windows-x64\blender.exe"
+          $work = "${{ github.workspace }}\work"
+          $tmdName = [System.IO.Path]::GetFileName($env:BASE_TMD)
+          $outTmd = Join-Path "$work\out_pack" $tmdName
+          $report = Join-Path $work "report.json"
+
+          $longFacesArg = ""
+          if ("${{ inputs.use_long_faces }}" -eq "true") {
+            $longFacesArg = "--long-faces"
+          }
+
+          $args = @(
+            "--background",
+            "--python-exit-code", "1",
+            "--python", "${{ github.workspace }}\scripts\skev_headless_replace.py",
+            "--",
+            "--base-tmd", "$env:BASE_TMD",
+            "--pmx", "${{ github.workspace }}\${{ inputs.pmx_path }}",
+            "--out-tmd", "$outTmd",
+            "--dds-dir", "$work\out_pack",
+            "--texconv", "C:\tools\bin\texconv.exe",
+            "--arm-angle", "${{ inputs.arm_tpose_angle }}",
+            "--weight-mode", "${{ inputs.weight_mode }}",
+            "--report", "$report"
+          )
+          if ($longFacesArg -ne "") { $args += $longFacesArg }
+
+          & $blender @args
+          if ($LASTEXITCODE -ne 0) {
+            throw "Blender gagal dengan exit code $LASTEXITCODE"
+          }
+
+          Write-Host "Hasil out_pack sebelum repack:"
+          Get-ChildItem "$work\out_pack" | Select-Object Name, Length
+
+      - name: Repack output folder into .cat using catalog.exe
+        shell: pwsh
+        run: |
+          $work = "${{ github.workspace }}\work"
+          $packDir = Join-Path $work "out_pack"
+          $outDir = Join-Path $work "final"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          # Pastikan file .cat dari hasil repack diambil dengan aman
+          Push-Location $work
+          & "C:\tools\sk_tools\cat_tool\catalog.exe" $packDir
+          Pop-Location
+
+          $catFiles = Get-ChildItem $work -Filter "*.cat" | Where-Object { $_.Name -ne "base.cat" }
+          if ($catFiles.Count -eq 0) {
+            $catFiles = Get-ChildItem $packDir -Filter "*.cat"
+          }
+          if ($catFiles.Count -eq 0) {
+            throw "catalog.exe tidak menghasilkan file .cat! Cek log missing texture di atas."
+          }
+
+          $targetCat = Join-Path $outDir "${{ inputs.output_name }}.cat"
+          Copy-Item -Path $catFiles[0].FullName -Destination $targetCat -Force
+          if (Test-Path "$work\report.json") {
+            Copy-Item -Path "$work\report.json" -Destination "$outDir\report.json" -Force
+          }
+
+          Write-Host "Output final siap:"
+          Get-ChildItem $outDir | Select-Object Name, Length
+
+      - name: Upload final .cat artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.output_name }}-skev-cat
+          path: |
+            work/final/${{ inputs.output_name }}.cat
+            work/final/report.json
+          retention-days: 14
