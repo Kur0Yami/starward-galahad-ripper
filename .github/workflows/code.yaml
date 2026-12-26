@@ -1,32 +1,66 @@
-name: Extract COMPASS Character
+name: Extract COMPASS Batch (List & Convert PMX)
 
 on:
   workflow_dispatch:
     inputs:
       mega_url:
-        description: "Mega.nz URL"
+        description: "Mega.nz URL bundle #COMPASS"
         required: true
         default: "https://mega.nz/file/PLxzmRoS#GDVc8hmCz7Z0i4qkkuylSGTasjYX0BIbgFwNHLRYyFM"
-      code:
-        description: "Kode hero (Amairo = fm00)"
+      mode:
+        description: "list = scan kode + contact sheet cutin; extract = ekstrak kode pilihan"
         required: true
-        default: "fm00"
-      all_skins:
-        description: "Ambil semua skin? (true = semua 33 folder, false = base 00 saja)"
+        type: choice
+        options:
+          - list
+          - extract
+        default: list
+      codes:
+        description: "Untuk mode=extract: kode hero dipisah koma (contoh: fm00,fm17)"
         required: false
-        default: "true"
+        default: ""
+      all_skins:
+        description: "Ambil semua skin? (false = base 00 saja)"
+        required: false
+        type: boolean
+        default: true
+      convert_pmx:
+        description: "Konversi *_home_* FBX ke PMX bersih (buang weapon & rumbai himo_* rekursif)?"
+        required: false
+        type: boolean
+        default: true
+      keep_weapons:
+        description: "Pertahankan mesh senjata & rumbai?"
+        required: false
+        type: boolean
+        default: false
+      commit_to_repo:
+        description: "Commit PMX zip ke compass/<code>/ di repo?"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
-  extract:
+  compass-batch:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        if: ${{ inputs.commit_to_repo == true }}
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Install tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq megatools zip
+          python3 -m pip install -q pillow
 
       - name: Download bundle from Mega
         run: |
@@ -34,59 +68,287 @@ jobs:
           megadl "${{ inputs.mega_url }}" --path /tmp/dl
           ls -lh /tmp/dl
 
-      - name: Extract hero model and textures
-        env:
-          CODE: ${{ inputs.code }}
-          ALL_SKINS: ${{ inputs.all_skins }}
+      - name: Mode LIST - Scan kode & buat contact sheet cutin
+        if: ${{ inputs.mode == 'list' }}
         run: |
           python3 - << 'PY'
-          import os, re, zipfile
+          import io, math, os, re, zipfile
+          from collections import defaultdict
+          from PIL import Image, ImageDraw, ImageFont
 
-          dl_dir = "/tmp/dl"
-          out_dir = "/tmp/out"
-          zips = [f for f in os.listdir(dl_dir) if f.lower().endswith(".zip")]
-          if not zips:
-              raise SystemExit("Tidak ada file .zip di /tmp/dl")
-
-          zp = os.path.join(dl_dir, zips[0])
-          code = os.environ["CODE"].strip().lower()
-          all_skins = os.environ.get("ALL_SKINS", "true").lower() == "true"
-
-          ext_dir = os.path.join(out_dir, "extracted")
-          os.makedirs(ext_dir, exist_ok=True)
-          count = 0
+          zp = os.path.join("/tmp/dl", [f for f in os.listdir("/tmp/dl") if f.lower().endswith(".zip")][0])
+          heroes = defaultdict(lambda: {"home": set(), "battle": set(), "tex": set(), "cutin": None})
 
           with zipfile.ZipFile(zp, "r") as z:
               for info in z.infolist():
                   if info.is_dir():
                       continue
-                  n = info.filename
-                  nl = n.lower()
-                  m = re.match(rf"^compass/animator/{re.escape(code)}_(battle|home)_(\d+)/", nl)
-                  if m and (all_skins or m.group(2) in ("00", "0")):
-                      z.extract(n, ext_dir)
-                      count += 1
-                  elif re.match(rf"^compass/sprite/ui_battle_hero_cutin_{re.escape(code)}_\d+\.png$", nl):
-                      z.extract(n, ext_dir)
-                      count += 1
+                  n, nl = info.filename, info.filename.lower()
+                  m = re.match(r"^compass/animator/([^/]+)_(home|battle)_(\d+)/(.+)$", nl)
+                  if m:
+                      code, kind, sid, rest = m.groups()
+                      heroes[code][kind].add(sid)
+                      if rest.endswith(".png") and os.path.basename(rest).startswith("ch_"):
+                          heroes[code]["tex"].add(os.path.basename(rest))
+                      continue
+                  mc = re.match(r"^compass/sprite/ui_battle_hero_cutin_([^/]+)_(\d+)\.png$", nl)
+                  if mc:
+                      code, sid = mc.groups()
+                      if heroes[code]["cutin"] is None or sid in ("00", "0"):
+                          heroes[code]["cutin"] = n
 
-          print(f"Total file terekstrak untuk {code}: {count}")
-          if count == 0:
-              raise SystemExit(f"Tidak ada file yang cocok untuk kode {code}")
+          lines = []
+          for code in sorted(heroes.keys()):
+              d = heroes[code]
+              tex = sorted(d["tex"])[0] if d["tex"] else "-"
+              lines.append(f"{code:12s} | home={len(d['home']):2d} | battle={len(d['battle']):2d} | tex={tex} | cutin={'yes' if d['cutin'] else 'no'}")
+
+          with open("/tmp/out/compass_hero_codes.txt", "w", encoding="utf-8") as f:
+              f.write("Target: Stellea (Attacker), Resalin Stout / Ryza (Tank), Meluna Lancherna (Gunner), Cu Sith (Attacker)\n")
+              f.write("=" * 95 + "\n" + "\n".join(lines) + "\n")
+          print("\n".join(lines))
+
+          cutin_codes = [c for c in sorted(heroes.keys()) if heroes[c]["cutin"]]
+          if cutin_codes:
+              tw, th, pad, cols = 220, 120, 10, 6
+              rows = math.ceil(len(cutin_codes) / cols)
+              sheet = Image.new("RGB", (cols * (tw + pad) + pad, rows * (th + 24 + pad) + pad), (24, 24, 28))
+              draw = ImageDraw.Draw(sheet)
+              try:
+                  font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 14)
+              except Exception:
+                  font = ImageFont.load_default()
+              with zipfile.ZipFile(zp, "r") as z:
+                  for idx, code in enumerate(cutin_codes):
+                      r, c = divmod(idx, cols)
+                      x, y = pad + c * (tw + pad), pad + r * (th + 24 + pad)
+                      try:
+                          im = Image.open(io.BytesIO(z.read(heroes[code]["cutin"]))).convert("RGB")
+                          im.thumbnail((tw, th))
+                          sheet.paste(im, (x + (tw - im.width) // 2, y + (th - im.height) // 2))
+                      except Exception:
+                          pass
+                      draw.text((x + 4, y + th + 4), f"{code} ({len(heroes[code]['home'])}h)", fill=(255, 230, 120), font=font)
+              sheet.save("/tmp/out/compass_all_cutins.png")
           PY
 
-      - name: Zip result
-        run: |
-          cd /tmp/out
-          zip -r "compass_${{ inputs.code }}.zip" extracted
-          ls -lh "compass_${{ inputs.code }}.zip"
-
-      - name: Upload to GitHub Release
+      - name: Upload LIST results
+        if: ${{ inputs.mode == 'list' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="compass-${{ inputs.code }}-${{ github.run_id }}"
-          gh release create "$TAG" "/tmp/out/compass_${{ inputs.code }}.zip" \
+          TAG="compass-list-${{ github.run_id }}"
+          FILES="/tmp/out/compass_hero_codes.txt"
+          [ -f /tmp/out/compass_all_cutins.png ] && FILES="$FILES /tmp/out/compass_all_cutins.png"
+          gh release create "$TAG" $FILES \
             --repo "${{ github.repository }}" \
-            --title "#COMPASS ${{ inputs.code }} (run ${{ github.run_id }})" \
-            --notes "Extracted ${{ inputs.code }} (all_skins=${{ inputs.all_skins }})"
+            --title "#COMPASS Hero List (run ${{ github.run_id }})" \
+            --notes "Cek compass_all_cutins.png dan compass_hero_codes.txt."
+
+      - name: Clone Model-To-PMX
+        if: ${{ inputs.mode == 'extract' && inputs.convert_pmx == true }}
+        run: git clone --depth 1 https://github.com/SaraKale/Model-To-PMX.git /tmp/m2p
+
+      - name: Mode EXTRACT - Ekstrak & opsional konversi PMX bersih
+        if: ${{ inputs.mode == 'extract' }}
+        env:
+          CODES: ${{ inputs.codes }}
+          ALL_SKINS: ${{ inputs.all_skins }}
+          CONVERT_PMX: ${{ inputs.convert_pmx }}
+          KEEP_WEAPONS: ${{ inputs.keep_weapons }}
+        run: |
+          python3 - << 'PY'
+          import os, re, shutil, subprocess, sys, zipfile
+
+          out_dir = "/tmp/out"
+          zp = os.path.join("/tmp/dl", [f for f in os.listdir("/tmp/dl") if f.lower().endswith(".zip")][0])
+          codes = [c.strip().lower() for c in os.environ.get("CODES", "").split(",") if c.strip()]
+          if not codes:
+              raise SystemExit("Isi input 'codes' terlebih dahulu (contoh: fm00,fm17).")
+
+          all_skins = os.environ.get("ALL_SKINS", "true").lower() == "true"
+          do_pmx = os.environ.get("CONVERT_PMX", "true").lower() == "true"
+          keep_weapons = os.environ.get("KEEP_WEAPONS", "false").lower() == "true"
+
+          counts = {c: 0 for c in codes}
+          with zipfile.ZipFile(zp, "r") as z:
+              for info in z.infolist():
+                  if info.is_dir():
+                      continue
+                  n, nl = info.filename, info.filename.lower()
+                  for code in codes:
+                      m = re.match(rf"^compass/animator/{re.escape(code)}_(battle|home)_(\d+)/", nl)
+                      if m and (all_skins or m.group(2) in ("00", "0")):
+                          dest = os.path.join(out_dir, "raw", code)
+                          os.makedirs(dest, exist_ok=True)
+                          z.extract(n, dest)
+                          counts[code] += 1
+                          break
+                      elif re.match(rf"^compass/sprite/ui_battle_hero_cutin_{re.escape(code)}_\d+\.png$", nl):
+                          dest = os.path.join(out_dir, "raw", code)
+                          os.makedirs(dest, exist_ok=True)
+                          z.extract(n, dest)
+                          counts[code] += 1
+                          break
+
+          rel_zips = []
+          for code in codes:
+              rdir = os.path.join(out_dir, "raw", code)
+              print(f"[{code}] extracted {counts[code]} files")
+              if not os.path.isdir(rdir):
+                  continue
+              rzip = os.path.join(out_dir, f"compass_{code}.zip")
+              with zipfile.ZipFile(rzip, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as zf:
+                  for root, _, files in os.walk(rdir):
+                      for fn in files:
+                          fp = os.path.join(root, fn)
+                          zf.write(fp, os.path.relpath(fp, rdir))
+              rel_zips.append(rzip)
+
+          if do_pmx:
+              sys.path.insert(0, "/tmp/m2p")
+              sys.path.insert(0, "/tmp/m2p/formats")
+              import pmxio
+
+              CORE_MAP = {
+                  "Character1_Reference": "全ての親", "Character1_Hips": "下半身",
+                  "Character1_Spine": "上半身", "Character1_Spine1": "上半身1", "Character1_Spine2": "上半身2",
+                  "Character1_Neck": "首", "Character1_Head": "頭",
+                  "Character1_LeftShoulder": "左肩", "Character1_LeftArm": "左腕", "Character1_LeftForeArm": "左ひじ", "Character1_LeftHand": "左手首",
+                  "Character1_RightShoulder": "右肩", "Character1_RightArm": "右腕", "Character1_RightForeArm": "右ひじ", "Character1_RightHand": "右手首",
+                  "Character1_LeftUpLeg": "左足", "Character1_LeftLeg": "左ひざ", "Character1_LeftFoot": "左足首", "Character1_LeftToeBase": "左つま先",
+                  "Character1_RightUpLeg": "右足", "Character1_RightLeg": "右ひざ", "Character1_RightFoot": "右足首", "Character1_RightToeBase": "右つま先",
+              }
+              for side, jp in [("Left", "左"), ("Right", "右")]:
+                  CORE_MAP[f"Character1_{side}HandThumb1"] = f"{jp}親指０"
+                  CORE_MAP[f"Character1_{side}HandThumb2"] = f"{jp}親指１"
+                  CORE_MAP[f"Character1_{side}HandThumb3"] = f"{jp}親指２"
+                  for eng, fjp in [("Index", "人指"), ("Middle", "中指"), ("Ring", "薬指"), ("Pinky", "小指")]:
+                      CORE_MAP[f"Character1_{side}Hand{eng}1"] = f"{jp}{fjp}１"
+                      CORE_MAP[f"Character1_{side}Hand{eng}2"] = f"{jp}{fjp}２"
+                      CORE_MAP[f"Character1_{side}Hand{eng}3"] = f"{jp}{fjp}３"
+
+              def is_root_drop(name):
+                  nl = name.lower()
+                  return nl in ("mask2", "mask2_root") or (not keep_weapons and nl.startswith("weapon"))
+
+              def clean_pmx(in_pmx, out_pmx, code, sid):
+                  m = pmxio.read_pmx(in_pmx)
+                  old_bones = m["bones"]
+                  drop_ids = {i for i, b in enumerate(old_bones) if is_root_drop(b["name"])}
+                  chg = True
+                  while chg:
+                      chg = False
+                      for bi, b in enumerate(old_bones):
+                          if bi not in drop_ids and b["parent"] in drop_ids:
+                              drop_ids.add(bi); chg = True
+
+                  def v_drop(v):
+                      ws, bs = v["wweights"], v["wbones"]
+                      if v["wtype"] == 0:
+                          return bs[0] in drop_ids
+                      td = tk = 0.0
+                      for bi, w in zip(bs, ws):
+                          if bi in drop_ids: td += w
+                          else: tk += w
+                      if len(ws) < len(bs):
+                          rem = max(0.0, 1.0 - sum(ws))
+                          if bs[-1] in drop_ids: td += rem
+                          else: tk += rem
+                      return td > tk
+
+                  km = [not v_drop(v) for v in m["vertices"]]
+                  nf = [(m["faces"][i], m["faces"][i+1], m["faces"][i+2]) for i in range(0, len(m["faces"]), 3) if km[m["faces"][i]] and km[m["faces"][i+1]] and km[m["faces"][i+2]]]
+                  uv = {idx for f in nf for idx in f}
+                  o2nv, nverts = {}, []
+                  for oi, v in enumerate(m["vertices"]):
+                      if oi in uv:
+                          o2nv[oi] = len(nverts)
+                          nverts.append(dict(v))
+                  rf = [o2nv[i] for f in nf for i in f]
+                  ub = {bi for v in nverts for bi in v["wbones"] if 0 <= bi < len(old_bones)}
+                  keep_b = sorted(i for i, b in enumerate(old_bones) if i not in drop_ids and (b["name"] in CORE_MAP or i in ub or (any(k in b["name"] for k in ["brest_", "sode_", "hair_", "hairBack_", "sidehair_", "ribonBack_", "ribon_", "bell", "tail", "tassel_", "skirt", "ribbon"]) and not b["name"].endswith(("_offset", "_point", "_point_re")))))
+                  o2nb = {oi: ni for ni, oi in enumerate(keep_b)}
+                  def kp(oi):
+                      p, seen = old_bones[oi].get("parent", -1), set()
+                      while p >= 0 and p not in seen:
+                          seen.add(p)
+                          if p in o2nb: return o2nb[p]
+                          p = old_bones[p].get("parent", -1)
+                      return -1
+                  nbones = []
+                  for oi in keep_b:
+                      ob = dict(old_bones[oi])
+                      ob["name_en"] = ob["name"]
+                      ob["name"] = CORE_MAP.get(ob["name"], ob["name"])
+                      ob["parent"] = kp(oi)
+                      if isinstance(ob.get("tail"), int):
+                          ob["tail"] = o2nb.get(ob["tail"], -1) if ob["tail"] >= 0 else -1
+                      nbones.append(ob)
+                  for v in nverts:
+                      v["wbones"] = [o2nb.get(bi, 0) for bi in v["wbones"]]
+                  nmats = [dict(mat, faces=len(rf)) for mat in m["materials"]]
+                  pmxio.write_pmx({
+                      "version": 2.0, "enc": 0, "add_uv": m.get("add_uv", 0),
+                      "name": f"{code}_{sid}", "name_en": f"{code}_{sid}",
+                      "comment": f"COMPASS {code} skin {sid}", "comment_en": f"COMPASS {code} skin {sid}",
+                      "vertices": nverts, "faces": rf, "textures": [t.replace("\\", "/") for t in m["textures"]],
+                      "materials": nmats, "bones": nbones, "morphs": [],
+                      "frames": [{"name": "Root", "name_en": "Root", "special": 1, "items": [(0, 0)]}, {"name": "表情", "name_en": "Exp", "special": 1, "items": []}],
+                      "rigid_bodies": [], "joints": [],
+                  }, out_pmx)
+
+              for code in codes:
+                  rdir = os.path.join(out_dir, "raw", code)
+                  if not os.path.isdir(rdir): continue
+                  odir = os.path.abspath(os.path.join("compass", code))
+                  os.makedirs(odir, exist_ok=True)
+                  hits = []
+                  for root, _, files in os.walk(rdir):
+                      mi = re.search(rf"^{re.escape(code)}_home_(\d+)$", os.path.basename(root), re.I)
+                      if mi:
+                          fbxs = [f for f in files if f.lower().endswith(".fbx")]
+                          if fbxs: hits.append((mi.group(1), os.path.join(root, fbxs[0])))
+                  for sid, fbxp in sorted(hits, key=lambda x: int(x[0])):
+                      wraw, wcln = f"/tmp/wr/{code}_{sid}", f"/tmp/wc/{code}_{sid}"
+                      os.makedirs(wraw, exist_ok=True); os.makedirs(os.path.join(wcln, "textures"), exist_ok=True)
+                      rpmx, cpmx = os.path.join(wraw, f"{code}_{sid}.pmx"), os.path.join(wcln, f"{code}_{sid}.pmx")
+                      subprocess.run([sys.executable, "/tmp/m2p/convert/fbx2pmx.py", fbxp, "-o", rpmx, "--scale", "mmd", "--no-morphs"], check=True)
+                      if os.path.isdir(os.path.join(wraw, "textures")):
+                          for fn in os.listdir(os.path.join(wraw, "textures")):
+                              shutil.copy2(os.path.join(wraw, "textures", fn), os.path.join(wcln, "textures", fn))
+                      clean_pmx(rpmx, cpmx, code, sid)
+                      zout = os.path.join(odir, f"{code}_{sid}.zip")
+                      with zipfile.ZipFile(zout, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                          zf.write(cpmx, f"{code}_{sid}/{code}_{sid}.pmx")
+                          for fn in sorted(os.listdir(os.path.join(wcln, "textures"))):
+                              zf.write(os.path.join(wcln, "textures", fn), f"{code}_{sid}/textures/{fn}")
+                      print(f"OK {zout}")
+                      rel_zips.append(zout)
+
+          with open("/tmp/out/release_files.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(rel_zips))
+          PY
+
+      - name: Upload EXTRACT results
+        if: ${{ inputs.mode == 'extract' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="compass-batch-${{ github.run_id }}"
+          mapfile -t FILES < /tmp/out/release_files.txt
+          gh release create "$TAG" "${FILES[@]}" \
+            --repo "${{ github.repository }}" \
+            --title "#COMPASS Batch (${{ inputs.codes }}, run ${{ github.run_id }})" \
+            --notes "Extracted codes=${{ inputs.codes }} all_skins=${{ inputs.all_skins }} convert_pmx=${{ inputs.convert_pmx }}"
+
+      - name: Commit compass/*/*.zip to repo
+        if: ${{ inputs.mode == 'extract' && inputs.convert_pmx == true && inputs.commit_to_repo == true }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add compass/*/*.zip
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: extract & convert COMPASS codes (${{ inputs.codes }}) to PMX"
+            git push
+          fi
