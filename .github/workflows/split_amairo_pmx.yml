@@ -1,0 +1,322 @@
+name: Split Amairo FM00 to PMX Zips
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_url:
+        description: "URL zip sumber compass_fm00.zip"
+        required: false
+        default: "https://github.com/Kur0Yami/starward-galahad-ripper/releases/download/compass-fm00-51871348261/compass_fm00.zip"
+      only_skins:
+        description: "Filter ID skin dipisah koma (kosongkan = semua 19 skin)"
+        required: false
+        default: ""
+      commit_to_repo:
+        description: "Commit compass/amairo_XX.zip ke repo?"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  split-pmx:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Clone Model-To-PMX
+        run: |
+          git clone --depth 1 https://github.com/SaraKale/Model-To-PMX.git /tmp/m2p
+
+      - name: Download compass_fm00.zip
+        env:
+          RELEASE_URL: ${{ github.event.inputs.release_url }}
+        run: |
+          curl -L --fail -o /tmp/compass_fm00.zip "$RELEASE_URL"
+          mkdir -p /tmp/amairo_src
+          unzip -q -o /tmp/compass_fm00.zip '*fm00_home_*/*' -d /tmp/amairo_src
+          ls -1 /tmp/amairo_src/extracted/COMPASS/Animator/
+
+      - name: Convert and clean each skin to PMX zip
+        env:
+          ONLY_SKINS: ${{ github.event.inputs.only_skins }}
+        run: |
+          cat << 'EOF' > /tmp/split_amairo.py
+          import os, re, shutil, subprocess, sys, zipfile
+          sys.path.insert(0, "/tmp/m2p")
+          sys.path.insert(0, "/tmp/m2p/formats")
+          import pmxio
+
+          CORE_MAP = {
+              "Character1_Reference": "全ての親",
+              "Character1_Hips": "下半身",
+              "Character1_Spine": "上半身",
+              "Character1_Spine1": "上半身1",
+              "Character1_Spine2": "上半身2",
+              "Character1_Neck": "首",
+              "Character1_Head": "頭",
+              "Character1_LeftShoulder": "左肩",
+              "Character1_LeftArm": "左腕",
+              "Character1_LeftForeArm": "左ひじ",
+              "Character1_LeftHand": "左手首",
+              "Character1_RightShoulder": "右肩",
+              "Character1_RightArm": "右腕",
+              "Character1_RightForeArm": "右ひじ",
+              "Character1_RightHand": "右手首",
+              "Character1_LeftUpLeg": "左足",
+              "Character1_LeftLeg": "左ひざ",
+              "Character1_LeftFoot": "左足首",
+              "Character1_LeftToeBase": "左つま先",
+              "Character1_RightUpLeg": "右足",
+              "Character1_RightLeg": "右ひざ",
+              "Character1_RightFoot": "右足首",
+              "Character1_RightToeBase": "右つま先",
+          }
+
+          for side, jp in [("Left", "左"), ("Right", "右")]:
+              CORE_MAP[f"Character1_{side}HandThumb1"] = f"{jp}親指０"
+              CORE_MAP[f"Character1_{side}HandThumb2"] = f"{jp}親指１"
+              CORE_MAP[f"Character1_{side}HandThumb3"] = f"{jp}親指２"
+              for eng, fjp in [("Index", "人指"), ("Middle", "中指"), ("Ring", "薬指"), ("Pinky", "小指")]:
+                  CORE_MAP[f"Character1_{side}Hand{eng}1"] = f"{jp}{fjp}１"
+                  CORE_MAP[f"Character1_{side}Hand{eng}2"] = f"{jp}{fjp}２"
+                  CORE_MAP[f"Character1_{side}Hand{eng}3"] = f"{jp}{fjp}３"
+
+          def is_drop_mesh_bone(name):
+              nl = name.lower()
+              return nl.startswith("weapon") or nl == "mask2" or nl == "mask2_root"
+
+          def clean_pmx(in_pmx, out_pmx, skin_id):
+              m = pmxio.read_pmx(in_pmx)
+              old_bones = m["bones"]
+              old_names = [b["name"] for b in old_bones]
+              merge_to = {i: i for i in range(len(old_bones))}
+              name_to_idx = {b["name"]: i for i, b in enumerate(old_bones)}
+
+              for i, b in enumerate(old_bones):
+                  n = b["name"]
+                  if n.endswith("Thumb4"):
+                      t = n[:-1] + "3"
+                      if t in name_to_idx:
+                          merge_to[i] = name_to_idx[t]
+                  if len(old_bones) > 125:
+                      if n.startswith("skirt") and not n.endswith("_offset") and n[-1].isdigit():
+                          base, ic = n[:-1], n[-1]
+                          if ic == "2" and (base + "1") in name_to_idx:
+                              merge_to[i] = name_to_idx[base + "1"]
+                          elif ic == "4" and (base + "3") in name_to_idx:
+                              merge_to[i] = name_to_idx[base + "3"]
+                          elif ic in ("6", "7", "8") and (base + "5") in name_to_idx:
+                              merge_to[i] = name_to_idx[base + "5"]
+                      if n.startswith("tail") and n[4:].isdigit():
+                          k = int(n[4:])
+                          if k % 2 == 0 and f"tail{k-1}" in name_to_idx:
+                              merge_to[i] = name_to_idx[f"tail{k-1}"]
+                      if n.startswith("tassel_") and not n.endswith("_offset") and n[-1].isdigit():
+                          base = n[:-1]
+                          if n[-1] == "2" and (base + "1") in name_to_idx:
+                              merge_to[i] = name_to_idx[base + "1"]
+                          elif n[-1] == "4" and (base + "3") in name_to_idx:
+                              merge_to[i] = name_to_idx[base + "3"]
+
+              def resolve_merge(idx):
+                  seen = set()
+                  while merge_to.get(idx, idx) != idx and idx not in seen:
+                      seen.add(idx)
+                      idx = merge_to[idx]
+                  return idx
+
+              drop_bone_ids = {i for i, n in enumerate(old_names) if is_drop_mesh_bone(n)}
+              def vert_is_dropped(v):
+                  ws, bs = v["wweights"], v["wbones"]
+                  if v["wtype"] == 0:
+                      return bs[0] in drop_bone_ids
+                  td = tk = 0.0
+                  for bi, w in zip(bs, ws):
+                      if bi in drop_bone_ids:
+                          td += w
+                      else:
+                          tk += w
+                  if len(ws) < len(bs):
+                      rem = max(0.0, 1.0 - sum(ws))
+                      if bs[-1] in drop_bone_ids:
+                          td += rem
+                      else:
+                          tk += rem
+                  return td > tk
+
+              kept_mask = [not vert_is_dropped(v) for v in m["vertices"]]
+              flat_f = m["faces"]
+              new_faces = []
+              for fi in range(0, len(flat_f), 3):
+                  a, b, c = flat_f[fi], flat_f[fi+1], flat_f[fi+2]
+                  if kept_mask[a] and kept_mask[b] and kept_mask[c]:
+                      new_faces.append((a, b, c))
+
+              used_v = set()
+              for f in new_faces:
+                  used_v.update(f)
+              old_to_new_v = {}
+              new_verts = []
+              for oi, v in enumerate(m["vertices"]):
+                  if oi in used_v:
+                      old_to_new_v[oi] = len(new_verts)
+                      vc = dict(v)
+                      vc["wbones"] = [resolve_merge(bi) if 0 <= bi < len(old_bones) else 0 for bi in v["wbones"]]
+                      new_verts.append(vc)
+
+              remapped_faces = [idx for (a, b, c) in new_faces for idx in (old_to_new_v[a], old_to_new_v[b], old_to_new_v[c])]
+              used_b = {bi for v in new_verts for bi in v["wbones"] if 0 <= bi < len(old_bones)}
+
+              keep_b_old = set()
+              for i, b in enumerate(old_bones):
+                  n = b["name"]
+                  if is_drop_mesh_bone(n) or resolve_merge(i) != i:
+                      continue
+                  if n in CORE_MAP or i in used_b:
+                      keep_b_old.add(i)
+                  elif any(k in n for k in ["brest_", "sode_", "hair_", "hairBack_", "ribonBack_", "ribon_", "bell", "tail", "tassel_", "skirt", "ribbon"]):
+                      if not n.endswith(("_offset", "_point", "_point_re")):
+                          keep_b_old.add(i)
+
+              kept_order = sorted(keep_b_old)
+              old_to_new_b = {oi: ni for ni, oi in enumerate(kept_order)}
+
+              def find_kept_parent(oi):
+                  p = old_bones[oi].get("parent", -1)
+                  seen = set()
+                  while p >= 0 and p not in seen:
+                      seen.add(p)
+                      pm = resolve_merge(p)
+                      if pm in old_to_new_b:
+                          return old_to_new_b[pm]
+                      p = old_bones[p].get("parent", -1)
+                  return -1
+
+              new_bones = []
+              for oi in kept_order:
+                  ob = dict(old_bones[oi])
+                  oname = ob["name"]
+                  ob["name"] = CORE_MAP.get(oname, oname)
+                  ob["name_en"] = oname
+                  ob["parent"] = find_kept_parent(oi)
+                  tb = ob.get("tail")
+                  if isinstance(tb, int):
+                      ob["tail"] = old_to_new_b.get(resolve_merge(tb), -1) if tb >= 0 else -1
+                  new_bones.append(ob)
+
+              for v in new_verts:
+                  v["wbones"] = [old_to_new_b.get(bi, 0) for bi in v["wbones"]]
+
+              new_mats = []
+              for mat in m["materials"]:
+                  mc = dict(mat)
+                  mc["faces"] = len(remapped_faces)
+                  new_mats.append(mc)
+
+              m_out = {
+                  "version": 2.0,
+                  "enc": 0,
+                  "add_uv": m.get("add_uv", 0),
+                  "name": f"Amairo_{skin_id}",
+                  "name_en": f"Amairo_{skin_id}",
+                  "comment": f"Kitsunegasaki Amairo skin {skin_id} (cleaned PMX)",
+                  "comment_en": f"Kitsunegasaki Amairo skin {skin_id}",
+                  "vertices": new_verts,
+                  "faces": remapped_faces,
+                  "textures": [t.replace("\\", "/") for t in m["textures"]],
+                  "materials": new_mats,
+                  "bones": new_bones,
+                  "morphs": [],
+                  "frames": [
+                      {"name": "Root", "name_en": "Root", "special": 1, "items": [(0, 0)]},
+                      {"name": "表情", "name_en": "Exp", "special": 1, "items": []},
+                  ],
+                  "rigid_bodies": [],
+                  "joints": [],
+              }
+              os.makedirs(os.path.dirname(out_pmx), exist_ok=True)
+              pmxio.write_pmx(m_out, out_pmx)
+              return len(new_verts), len(remapped_faces) // 3, len(new_bones)
+
+          src_root = "/tmp/amairo_src/extracted/COMPASS/Animator"
+          out_root = os.path.abspath("compass")
+          os.makedirs(out_root, exist_ok=True)
+
+          only_raw = os.environ.get("ONLY_SKINS", "").strip()
+          only_set = {s.strip() for s in only_raw.split(",") if s.strip()} if only_raw else None
+
+          folders = sorted(d for d in os.listdir(src_root) if re.fullmatch(r"fm00_home_\d+", d))
+          summary = []
+          for folder in folders:
+              skin_id = folder.split("_")[-1]
+              if only_set and skin_id not in only_set:
+                  continue
+              fdir = os.path.join(src_root, folder)
+              fbx_path = os.path.join(fdir, f"{folder}.fbx")
+              if not os.path.isfile(fbx_path):
+                  print(f"SKIP {folder}: missing fbx")
+                  continue
+
+              work_raw = f"/tmp/work_raw/{skin_id}"
+              work_clean = f"/tmp/work_clean/{skin_id}"
+              os.makedirs(work_raw, exist_ok=True)
+              os.makedirs(os.path.join(work_clean, "textures"), exist_ok=True)
+
+              raw_pmx = os.path.join(work_raw, f"amairo_{skin_id}.pmx")
+              clean_pmx_path = os.path.join(work_clean, f"amairo_{skin_id}.pmx")
+
+              subprocess.run([
+                  sys.executable, "/tmp/m2p/convert/fbx2pmx.py",
+                  fbx_path, "-o", raw_pmx, "--scale", "mmd", "--no-morphs"
+              ], check=True)
+
+              tex_src = os.path.join(work_raw, "textures")
+              if os.path.isdir(tex_src):
+                  for fn in os.listdir(tex_src):
+                      shutil.copy2(os.path.join(tex_src, fn), os.path.join(work_clean, "textures", fn))
+
+              nv, nt, nb = clean_pmx(raw_pmx, clean_pmx_path, skin_id)
+
+              zip_path = os.path.join(out_root, f"amairo_{skin_id}.zip")
+              with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                  zf.write(clean_pmx_path, f"amairo_{skin_id}/amairo_{skin_id}.pmx")
+                  tdir = os.path.join(work_clean, "textures")
+                  for fn in sorted(os.listdir(tdir)):
+                      zf.write(os.path.join(tdir, fn), f"amairo_{skin_id}/textures/{fn}")
+
+              kb = os.path.getsize(zip_path) // 1024
+              print(f"OK amairo_{skin_id}.zip ({kb} KB) | verts={nv} tris={nt} bones={nb}")
+              summary.append((skin_id, kb, nv, nt, nb))
+
+          print(f"\nTOTAL BUILT: {len(summary)} skins -> compass/")
+          EOF
+          python3 /tmp/split_amairo.py
+
+      - name: Commit compass/*.zip to repo
+        if: ${{ github.event.inputs.commit_to_repo == 'true' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add compass/*.zip
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan pada compass/*.zip"
+          else
+            git commit -m "chore: split Amairo fm00 skins into compass/amairo_*.zip (PMX)"
+            git push
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: amairo-pmx-skins
+          path: compass/amairo_*.zip
+          retention-days: 30
