@@ -1,16 +1,16 @@
-name: Extract #COMPASS Character from Mega
+name: Extract COMPASS Character
 
 on:
   workflow_dispatch:
     inputs:
       mega_url:
-        description: "Mega.nz public file URL"
+        description: "Mega.nz URL"
         required: true
         default: "https://mega.nz/file/PLxzmRoS#GDVc8hmCz7Z0i4qkkuylSGTasjYX0BIbgFwNHLRYyFM"
       keyword:
-        description: "Character filter (regex, case-insensitive)"
-        required: true
-        default: "amairo|kitsunegasaki|甘色|(^|[/_-])0?50([/_.-]|$)"
+        description: "Kode hero (contoh: xx00). Kosongkan dulu untuk cetak mapping"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -18,88 +18,95 @@ permissions:
 jobs:
   extract:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
     steps:
       - name: Install tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y megatools p7zip-full unzip python3
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq megatools zip
 
       - name: Download bundle from Mega
-        env:
-          MEGA_URL: ${{ inputs.mega_url }}
         run: |
           mkdir -p /tmp/dl /tmp/out
-          if command -v megadl >/dev/null 2>&1; then
-            megadl --path /tmp/dl "$MEGA_URL"
-          else
-            megatools dl --path /tmp/dl "$MEGA_URL"
-          fi
+          megadl "${{ inputs.mega_url }}" --path /tmp/dl
           ls -lh /tmp/dl
 
-      - name: Inspect structure and extract matching files
+      - name: Print hero mapping and extract
         env:
           KEYWORD: ${{ inputs.keyword }}
         run: |
           python3 - << 'PY'
           import os, re, zipfile
-          from collections import Counter
+          from collections import defaultdict
 
           dl_dir = "/tmp/dl"
           out_dir = "/tmp/out"
-          kw = re.compile(os.environ["KEYWORD"], re.IGNORECASE)
-          archive = os.path.join(dl_dir, os.listdir(dl_dir)[0])
-          print("Archive:", archive)
+          zips = [f for f in os.listdir(dl_dir) if f.lower().endswith(".zip")]
+          if not zips:
+              raise SystemExit("Tidak ada file .zip di /tmp/dl")
 
-          with zipfile.ZipFile(archive, "r") as z:
-              entries = [n for n in z.namelist() if not n.endswith("/")]
-              print(f"Total files: {len(entries)}")
+          zp = os.path.join(dl_dir, zips[0])
+          keyword = os.environ.get("KEYWORD", "").strip()
 
-              top1 = Counter(n.split("/")[0] for n in entries)
-              print("\n--- TOP-LEVEL FOLDERS ---")
-              for k, v in top1.most_common(40):
-                  print(f"  {k}: {v} files")
+          role_map = defaultdict(set)
+          all_codes = set()
+          pmx_files = []
+          matches = []
 
-              top2 = Counter("/".join(n.split("/")[:2]) for n in entries if "/" in n)
-              print("\n--- 2ND-LEVEL FOLDERS (first 80) ---")
-              for k, v in sorted(top2.items())[:80]:
-                  print(f"  {k}: {v} files")
-
-              print("\n--- SAMPLE FILE PATHS (first 40) ---")
-              for n in entries[:40]:
-                  print("  ", n)
-
-              exts = Counter(os.path.splitext(n)[1].lower() for n in entries)
-              print("\n--- EXTENSIONS ---")
-              for k, v in exts.most_common(20):
-                  print(f"  {k or '(none)'}: {v}")
-
+          with zipfile.ZipFile(zp, "r") as z:
+              names = [i.filename for i in z.infolist() if not i.is_dir()]
               with open(os.path.join(out_dir, "archive_index.txt"), "w", encoding="utf-8") as f:
-                  f.write("\n".join(entries))
+                  for n in names:
+                      f.write(n + "\n")
 
-              matches = [n for n in entries if kw.search(n)]
-              print(f"\n--- KEYWORD MATCHES: {len(matches)} ---")
-              for m in matches[:150]:
-                  print("  MATCH:", m)
+              for n in names:
+                  if n.lower().endswith(".pmx"):
+                      pmx_files.append(n)
+                  m_dir = re.match(r"^COMPASS/Animator/([a-z0-9]{2}00)_(?:battle|home)_", n)
+                  if m_dir:
+                      code = m_dir.group(1)
+                      all_codes.add(code)
+                      m_tex = re.search(r"/(ch_(attacker|sprinter|gunner|tank)_\d+)", n)
+                      if m_tex:
+                          role_map[m_tex.group(1)].add(code)
 
-              for m in matches:
-                  z.extract(m, os.path.join(out_dir, "extracted"))
+                  if keyword and re.search(re.escape(keyword), n, re.IGNORECASE):
+                      matches.append(n)
+
+              print(f"Total files: {len(names)}")
+              print("\n=== PMX FILES ===")
+              for p in pmx_files:
+                  print(" ", p)
+
+              print("\n=== ROLE -> CODE MAPPING (ATTACKER FIRST) ===")
+              for k in sorted(role_map.keys(), key=lambda s: (0 if "attacker" in s else 1, s)):
+                  print(f"  {k} -> {', '.join(sorted(role_map[k]))}")
+
+              print(f"\n=== ALL UNIQUE <code2>00 ({len(all_codes)}) ===")
+              print(" ", ", ".join(sorted(all_codes)))
+
+              if keyword:
+                  print(f"\n=== MATCHES FOR '{keyword}': {len(matches)} ===")
+                  ext_dir = os.path.join(out_dir, "extracted")
+                  os.makedirs(ext_dir, exist_ok=True)
+                  for m in matches:
+                      z.extract(m, ext_dir)
+                  for m in matches[:40]:
+                      print("  MATCH:", m)
           PY
 
       - name: Zip results
         run: |
           cd /tmp/out
-          if [ -d extracted ]; then
+          zip -9 archive_index.zip archive_index.txt
+          ls -lh archive_index.zip
+          if [ -d extracted ] && [ "$(ls -A extracted)" ]; then
             zip -r compass_character.zip extracted
             ls -lh compass_character.zip
           fi
-          zip -9 archive_index.zip archive_index.txt
-          ls -lh archive_index.zip
 
-      - name: Upload to GitHub Release (no artifact quota)
+      - name: Upload to GitHub Release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="compass-${{ github.run_id }}"
           FILES="/tmp/out/archive_index.zip"
@@ -107,5 +114,6 @@ jobs:
             FILES="$FILES /tmp/out/compass_character.zip"
           fi
           gh release create "$TAG" $FILES \
+            --repo "${{ github.repository }}" \
             --title "#COMPASS Extract (run ${{ github.run_id }})" \
-            --notes "Extracted with keyword: ${{ inputs.keyword }}"
+            --notes "Extracted via GitHub Actions"
