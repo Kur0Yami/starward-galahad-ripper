@@ -1,0 +1,106 @@
+name: Extract #COMPASS Character from Mega
+
+on:
+  workflow_dispatch:
+    inputs:
+      mega_url:
+        description: "Mega.nz public file URL"
+        required: true
+        default: "https://mega.nz/file/PLxzmRoS#GDVc8hmCz7Z0i4qkkuylSGTasjYX0BIbgFwNHLRYyFM"
+      keyword:
+        description: "Character filter (regex, case-insensitive)"
+        required: true
+        default: "amairo|kitsunegasaki|甘色|kitsu"
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y megatools p7zip-full unzip python3
+
+      - name: Download bundle from Mega
+        env:
+          MEGA_URL: ${{ inputs.mega_url }}
+        run: |
+          mkdir -p /tmp/dl /tmp/out
+          if command -v megadl >/dev/null 2>&1; then
+            megadl --path /tmp/dl "$MEGA_URL"
+          else
+            megatools dl --path /tmp/dl "$MEGA_URL"
+          fi
+          ls -lh /tmp/dl
+
+      - name: Index archive and extract matching files
+        env:
+          KEYWORD: ${{ inputs.keyword }}
+        run: |
+          python3 - << 'PY'
+          import os, re, subprocess, zipfile, shutil
+
+          dl_dir = "/tmp/dl"
+          out_dir = "/tmp/out"
+          kw = re.compile(os.environ["KEYWORD"], re.IGNORECASE)
+          files = [os.path.join(dl_dir, f) for f in os.listdir(dl_dir)]
+          if not files:
+              raise SystemExit("No downloaded file found!")
+          archive = files[0]
+          print("Archive:", archive)
+
+          entries = []
+          lower = archive.lower()
+          if lower.endswith(".zip"):
+              with zipfile.ZipFile(archive, "r") as z:
+                  entries = z.namelist()
+                  with open(os.path.join(out_dir, "archive_index.txt"), "w", encoding="utf-8") as f:
+                      f.write("\n".join(entries))
+                  matches = [n for n in entries if kw.search(n) and not n.endswith("/")]
+                  print(f"Total entries: {len(entries)}, Matches: {len(matches)}")
+                  for m in matches[:100]:
+                      print("  MATCH:", m)
+                  for m in matches:
+                      z.extract(m, os.path.join(out_dir, "extracted"))
+          else:
+              res = subprocess.run(["7z", "l", "-slt", archive], capture_output=True, text=True, check=True)
+              for line in res.stdout.splitlines():
+                  if line.startswith("Path = "):
+                      entries.append(line[7:].strip())
+              entries = entries[1:]  # skip archive path itself
+              with open(os.path.join(out_dir, "archive_index.txt"), "w", encoding="utf-8") as f:
+                  f.write("\n".join(entries))
+              matches = [n for n in entries if kw.search(n)]
+              print(f"Total entries: {len(entries)}, Matches: {len(matches)}")
+              for m in matches[:100]:
+                  print("  MATCH:", m)
+              if matches:
+                  list_file = "/tmp/matches.txt"
+                  with open(list_file, "w", encoding="utf-8") as f:
+                      f.write("\n".join(matches))
+                  subprocess.run(
+                      ["7z", "x", "-y", f"-o{os.path.join(out_dir, 'extracted')}", archive, f"@{list_file}"],
+                      check=True,
+                  )
+          PY
+
+      - name: Zip extracted character
+        run: |
+          cd /tmp/out
+          if [ -d extracted ]; then
+            zip -r compass_character.zip extracted archive_index.txt
+            ls -lh compass_character.zip
+          else
+            echo "No matched files extracted. Check archive_index.txt to find the exact folder/code name."
+          fi
+
+      - name: Upload result artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: compass-extracted
+          path: |
+            /tmp/out/compass_character.zip
+            /tmp/out/archive_index.txt
+          retention-days: 7
